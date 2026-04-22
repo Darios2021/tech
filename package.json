@@ -1,0 +1,15 @@
+{
+  "name": "tech",
+  "version": "1.0.0",
+  "description": "Automatización de estudio en Techtitute orquestada por Claude Code",
+  "main": "src/index.js",
+  "scripts": {
+    "login": "node src/navigator.js login",
+    "extract": "node src/navigator.js extract-modules",
+    "dump": "node src/navigator.js dump-page",
+    "module": "node src/navigator.js open-module"
+  },
+  "dependencies": {
+    "playwright": "^1.59.1"
+  }
+}

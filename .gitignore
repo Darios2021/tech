@@ -1,0 +1,25 @@
+# Credenciales y sesión
+credentials.json
+storageState.json
+user-data/
+
+# Contenido descargado y respuestas (personal)
+dumps/
+exams/
+notes/
+flashcards/
+memory/
+memory.json
+
+# Claude Code local (permisos personales)
+.claude/settings.local.json
+
+# Node
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# Sistema
+.DS_Store
+Thumbs.db
+*.log
