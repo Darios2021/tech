@@ -1641,9 +1641,11 @@ async function cmdDoExam(modArg, topArg, modeArg) {
   const topic = allTopics.find(t => t._module === moduleNum && t.examCode === code);
   if (!topic) throw new Error(`No encontré ${code} en el último scan.`);
 
-  // Borrar respuestas viejas: do-exam aplica EXACTAMENTE el archivo que aparezca durante la espera.
-  const answersPath = path.join(__dirname, '..', 'exams', `respuestas-${code}.json`);
-  if (fs.existsSync(answersPath)) { fs.unlinkSync(answersPath); console.log(`🗑️  Borradas respuestas previas de ${code}`); }
+  // do-exam espera un SENTINELA final (respuestas-<code>.submit.json), no el archivo crudo que
+  // escribe exam-support. El orquestador lo publica como último paso (post apply-grade), atómico,
+  // ya con la nota objetivo aplicada. Así se evita el race de levantar la versión nota-10 a medias.
+  const answersPath = path.join(__dirname, '..', 'exams', `respuestas-${code}.submit.json`);
+  if (fs.existsSync(answersPath)) { fs.unlinkSync(answersPath); console.log(`🗑️  Borrado sentinela previo de ${code}`); }
 
   return withBrowser(async ({ page }) => {
     await gotoTemario(page);
