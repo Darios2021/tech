@@ -1491,6 +1491,246 @@ async function cmdOpenModule(numArg) {
   });
 }
 
+// ===================== Helpers compartidos de examen =====================
+// NOTA: por ahora cmdFillExam mantiene su versión inline (probada en vivo). Estos helpers
+// los usa do-exam (sesión única). Unificar fill-exam con ellos más adelante (dedup pendiente).
+
+// Normaliza respuestas de varios schemas al canónico {questionIndex, inputName, optionValue}.
+function normalizeAnswers(rawAnswers, questions) {
+  return rawAnswers.map(a => {
+    const directValue = a.optionValue ?? a.value;
+    if (a.inputName && directValue != null) {
+      return { questionIndex: a.questionIndex ?? a.index ?? a.q ?? null, inputName: a.inputName, optionValue: String(directValue), optionLabel: a.optionLabel || a.label || a.choiceText || '' };
+    }
+    const qIdx = a.q ?? a.index ?? a.questionIndex ?? null;
+    if (qIdx != null && a.selected != null && questions.length) {
+      const q = questions.find(x => x.index === qIdx);
+      if (q && q.options) {
+        const cIdx = parseInt(a.selected, 10) - 1; // 1-based → 0-based
+        if (q.options[cIdx]) return { questionIndex: qIdx, inputName: q.inputName, optionValue: String(q.options[cIdx].value), optionLabel: q.options[cIdx].label };
+      }
+    }
+    const cIdx = a.choiceIndex ?? null;
+    if (qIdx != null && cIdx != null && questions.length) {
+      const q = questions.find(x => x.index === qIdx);
+      if (q && q.options && q.options[cIdx]) return { questionIndex: qIdx, inputName: q.inputName, optionValue: String(q.options[cIdx].value), optionLabel: q.options[cIdx].label };
+    }
+    return { questionIndex: qIdx, inputName: null, optionValue: null, optionLabel: a.choiceText || a.label || '' };
+  });
+}
+
+// Abre la URL del examen y, si hace falta, clickea la confirmación hasta ver inputs.
+async function openExamLive(page, examUrl) {
+  await page.goto(examUrl, { waitUntil: 'domcontentloaded', referer: page.url() });
+  await page.waitForTimeout(2500);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const inputsCount = await page.locator('input[type="radio"], input[type="checkbox"]').count();
+    if (inputsCount > 0) break;
+    const clicked = await clickFirstVisible(page, examStartButtons(page), 2500);
+    if (clicked) await page.waitForTimeout(3500);
+    else break;
+  }
+  console.log(`🌐 URL examen: ${page.url()}`);
+}
+
+// Devuelve el frame (incluido mainFrame) que realmente tiene los inputs del examen.
+async function pickExamFrame(page) {
+  let target = null, bestCount = 0;
+  for (const frame of page.frames()) {
+    try {
+      const count = await frame.evaluate(() => document.querySelectorAll('input[type="radio"], input[type="checkbox"]').length);
+      if (count > bestCount) { bestCount = count; target = frame; }
+    } catch (_) { /* frame detached */ }
+  }
+  if (!target) target = page.mainFrame();
+  console.log(`   📋 Inputs en target: ${bestCount} (frame: ${target === page.mainFrame() ? 'main' : target.url() || '<sin url>'})`);
+  return { target, count: bestCount };
+}
+
+// Aplica respuestas en una sola evaluate() (evita races con el timer). Devuelve {applied, missed}.
+async function applyAnswersToExam(target, answers) {
+  const toApply = answers
+    .filter(a => a.inputName && a.optionValue != null)
+    .map(a => ({ questionIndex: a.questionIndex, inputName: a.inputName, optionValue: String(a.optionValue) }));
+  const applyResult = await target.evaluate(items => {
+    const out = { applied: 0, missed: [], debug: {
+      totalInputs: document.querySelectorAll('input[type="radio"], input[type="checkbox"]').length,
+      itemsReceived: items.length,
+      firstItem: items[0] || null,
+    }};
+    for (const it of items) {
+      let el = document.getElementById(`${it.inputName}a${it.optionValue}`);
+      if (!el) {
+        const q = document.querySelectorAll(`input[name="${it.inputName}"]`);
+        for (const r of q) { if (r.value === it.optionValue) { el = r; break; } }
+      }
+      if (!el) { out.missed.push({ questionIndex: it.questionIndex, reason: 'no encontrado en DOM' }); continue; }
+      el.click(); // dispara onclick/onchange del framework del campus
+      if (el.checked) out.applied++;
+      else out.missed.push({ questionIndex: it.questionIndex, reason: 'click no marcó' });
+    }
+    return out;
+  }, toApply);
+  console.log(`   🔬 Debug:`, JSON.stringify(applyResult.debug));
+  const missed = applyResult.missed.concat(
+    answers.filter(a => !a.inputName || a.optionValue == null)
+           .map(a => ({ questionIndex: a.questionIndex, reason: 'sin inputName/optionValue' }))
+  );
+  return { applied: applyResult.applied, missed };
+}
+
+// Entrega el examen aceptando el confirm() nativo. Devuelve {navigated, urlAfter, screenshot}.
+async function submitExam(page, target, code) {
+  console.log('📤 Entregando...');
+  page.on('dialog', async d => { console.log(`   💬 Diálogo nativo: ${d.type()} "${d.message()}" → accept`); await d.accept(); });
+  const urlBefore = page.url();
+  try {
+    const submitLocator = target.locator('input[name="btnEntregar"], input[type="submit"][value*="Entregar" i], button:has-text("Entregar")').first();
+    await Promise.all([
+      page.waitForURL(u => u !== urlBefore, { timeout: 10000 }).catch(() => null),
+      submitLocator.click({ timeout: 4000 }),
+    ]);
+  } catch (e) {
+    console.log(`   ⚠️ Click falló: ${e.message}. Intento submit programático.`);
+    await target.evaluate(() => { const f = document.forms['PreguntaTest'] || document.querySelector('form'); if (f) f.submit(); });
+  }
+  await page.waitForTimeout(2500);
+  await clickFirstVisible(page, [
+    page.getByRole('button', { name: /Sí|Confirmar|Aceptar|Entregar/i }),
+    page.locator('input[type="submit"][value*="Sí" i]'),
+  ], 2500);
+  await page.waitForTimeout(3500);
+  ensureDumpDir();
+  const post = path.join(DUMP_DIR, `fill-${code}-submitted.png`);
+  await page.screenshot({ path: post, fullPage: true });
+  const urlAfter = page.url();
+  const navigated = urlAfter !== urlBefore;
+  console.log(`📤 URL después: ${urlAfter} · navegó: ${navigated ? 'SÍ' : 'NO'}`);
+  return { navigated, urlAfter, screenshot: post };
+}
+
+// Lee el tiempo restante del examen ("Tiempo para realizar el examen: 0h 44m 27s" o "HH:MM:SS").
+async function readExamRemainingSeconds(page) {
+  try {
+    return await page.evaluate(() => {
+      const txt = document.body ? (document.body.innerText || '') : '';
+      let m = txt.match(/(\d+)\s*h\s*(\d+)\s*m\s*(\d+)\s*s/i);
+      if (m) return (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+      m = txt.match(/\b(\d{1,2}):(\d{2}):(\d{2})\b/);
+      if (m) return (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+      return null;
+    });
+  } catch (_) { return null; }
+}
+
+// do-exam: UNA sola sesión. Abre el examen (arranca timer), extrae preguntas, ESPERA (browser
+// abierto) a que el orquestador escriba exams/respuestas-<code>.json, aplica y entrega. La espera
+// está acotada por el timer del examen (aborta sin entregar si se agota).
+async function cmdDoExam(modArg, topArg, modeArg) {
+  const moduleNum = parseInt(modArg, 10);
+  const topicNum = parseInt(topArg, 10);
+  const mode = (modeArg || 'submit').toLowerCase(); // 'submit' (default) | 'dry' (no entrega)
+  if (!moduleNum || !topicNum) throw new Error('Uso: do-exam <modulo> <tema> [submit|dry]');
+  const code = `M${moduleNum}T${topicNum}`;
+  const SAFETY_MARGIN_S = 120; // no entregar si quedan menos de 2 min
+  const POLL_MS = 3000;
+
+  const latest = findLatestPendingJson();
+  if (!latest) throw new Error('Falta dumps/pending-*.json. Corré explore-pending.');
+  const allTopics = (latest.modules || []).flatMap(m => (m.topics || []).map(t => ({ ...t, _module: m.num })));
+  const topic = allTopics.find(t => t._module === moduleNum && t.examCode === code);
+  if (!topic) throw new Error(`No encontré ${code} en el último scan.`);
+
+  // Borrar respuestas viejas: do-exam aplica EXACTAMENTE el archivo que aparezca durante la espera.
+  const answersPath = path.join(__dirname, '..', 'exams', `respuestas-${code}.json`);
+  if (fs.existsSync(answersPath)) { fs.unlinkSync(answersPath); console.log(`🗑️  Borradas respuestas previas de ${code}`); }
+
+  return withBrowser(async ({ page }) => {
+    await gotoTemario(page);
+    await clickExpandirTodo(page);
+
+    let examUrl = topic.examUrl;
+    if (!examUrl) {
+      const fresh = await scanModuleProgress(page, moduleNum);
+      examUrl = (fresh.topics || []).find(t => t.examCode === code)?.examUrl;
+    }
+    if (!examUrl) throw new Error(`No encontré URL del examen ${code}.`);
+
+    // 1) Abrir examen (arranca timer) + extraer preguntas — browser queda ABIERTO.
+    console.log(`🎯 Abriendo examen ${code} (sesión única)`);
+    await openExamLive(page, examUrl);
+    const { target } = await pickExamFrame(page);
+    const remaining0 = await readExamRemainingSeconds(page);
+    console.log(`⏱️  Tiempo restante al abrir: ${remaining0 != null ? `${remaining0}s (~${Math.floor(remaining0/60)}m)` : 'desconocido'}`);
+
+    const extracted = await extractExamQuestions(target);
+    ensureDumpDir();
+    const examFile = path.join(DUMP_DIR, `exam-${code}.json`);
+    fs.writeFileSync(examFile, JSON.stringify({ examCode: code, module: moduleNum, topic: topicNum, topicTitle: topic.title || topic.topicTitle, timestamp: new Date().toISOString(), url: page.url(), ...extracted }, null, 2), 'utf8');
+    fs.writeFileSync(path.join(DUMP_DIR, `exam-${code}.html`), await page.content(), 'utf8');
+    console.log(`📝 Preguntas detectadas: ${extracted.questionCount} → ${examFile}`);
+    if (extracted.questionCount === 0) {
+      await page.screenshot({ path: path.join(DUMP_DIR, `exam-${code}.png`), fullPage: true });
+      throw new Error('0 preguntas extraídas. NO espero respuestas. Revisá HTML/screenshot.');
+    }
+
+    // 2) ESPERAR (browser abierto) el archivo de respuestas, acotado por el timer.
+    const budgetS = (remaining0 != null ? remaining0 : 1800) - SAFETY_MARGIN_S;
+    const startWait = Date.now();
+    console.log(`⏳ Esperando ${answersPath} (presupuesto ~${Math.max(0, Math.floor(budgetS))}s)...`);
+    let answersDoc = null;
+    while (true) {
+      if (fs.existsSync(answersPath)) {
+        await page.waitForTimeout(1500); // settle contra escrituras a medias
+        try { answersDoc = JSON.parse(fs.readFileSync(answersPath, 'utf8')); break; }
+        catch (_) { /* archivo a medio escribir: reintentar */ }
+      }
+      const elapsedS = (Date.now() - startWait) / 1000;
+      const remainingNow = await readExamRemainingSeconds(page);
+      if ((remainingNow != null && remainingNow <= SAFETY_MARGIN_S) || elapsedS >= budgetS) {
+        await page.screenshot({ path: path.join(DUMP_DIR, `do-${code}-timeout.png`), fullPage: true });
+        console.log(`🛑 ABORT: se agotó el tiempo esperando respuestas (restante=${remainingNow}s). NO entrego.`);
+        return { code, aborted: 'timeout-waiting-answers', remaining: remainingNow };
+      }
+      await page.waitForTimeout(POLL_MS);
+    }
+
+    // 3) Aplicar
+    let rawAnswers = answersDoc.answers || answersDoc.respuestas || answersDoc;
+    if (!Array.isArray(rawAnswers)) throw new Error('El JSON de respuestas no tiene array.');
+    const answers = normalizeAnswers(rawAnswers, extracted.questions || []);
+    console.log(`📝 Aplicando ${answers.length} respuestas...`);
+    const { applied, missed } = await applyAnswersToExam(target, answers);
+    console.log(`   ✅ Aplicadas: ${applied}/${answers.length}`);
+    for (const m of missed) console.log(`      ⚠️ Q${m.questionIndex}: ${m.reason}`);
+    const checkedCount = await target.locator('input[type="radio"]:checked, input[type="checkbox"]:checked').count();
+    console.log(`   🔎 Marcados en DOM: ${checkedCount}`);
+    await page.screenshot({ path: path.join(DUMP_DIR, `fill-${code}-applied.png`), fullPage: true });
+
+    // 4) Blindaje anti-entrega-en-0/incompleta
+    if (answers.length === 0 || applied === 0 || checkedCount === 0) {
+      console.log(`🛑 ABORT: 0 respuestas (answers=${answers.length}, applied=${applied}, marcados=${checkedCount}). NO entrego vacío.`);
+      return { code, applied, checkedCount, aborted: 'zero-answers' };
+    }
+    if (applied < answers.length || checkedCount < answers.length) {
+      console.log(`🛑 ABORT: incompleto (aplicadas ${applied}, marcadas ${checkedCount}, esperadas ${answers.length}). NO entrego.`);
+      return { code, applied, checkedCount, aborted: 'incomplete' };
+    }
+
+    if (mode === 'dry') {
+      console.log('\n👉 MODO DRY: aplicado, NO entrego. ENTER cierra (no entrega).');
+      await waitEnter('ENTER para cerrar (no entrega): ');
+      return { code, applied, checkedCount, mode: 'dry' };
+    }
+
+    // 5) Entregar
+    const sub = await submitExam(page, target, code);
+    const submitted = sub.navigated && /Entregar\.aspx/i.test(sub.urlAfter);
+    console.log(submitted ? '✅ Examen ENTREGADO.' : '⚠️ Entrega dudosa: revisá el screenshot.');
+    return { code, applied, checkedCount, submitted, urlAfter: sub.urlAfter };
+  });
+}
+
 const COMMANDS = {
   login: cmdLogin,
   'extract-modules': cmdExtractModules,
@@ -1500,6 +1740,7 @@ const COMMANDS = {
   'take-exam': cmdTakeExam,
   'assist-exam': cmdAssistExam,
   'fill-exam': cmdFillExam,
+  'do-exam': cmdDoExam,
   'list-pending': cmdListPending,
   'dump-page': cmdDumpPage,
   'dump-home': cmdDumpHome,
