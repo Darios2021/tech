@@ -438,27 +438,28 @@ async function scanModuleProgress(page, moduleNum) {
         continue;
       }
 
-      const resourceKeywords = /^(Video|Tema multimedia|Pdf|Escenario|Materiales complementarios)/i;
-      if (resourceKeywords.test(line)) {
-        if (current) {
-          // Consumir la próxima URL de la queue para este label. Si se agotan (recurso bloqueado
-          // sin link en el DOM), cae a null. Así cada tema toma SU propia URL, no la del T1.
-          const queue = linkQueueByText.get(line);
-          const url = (queue && queue.length) ? queue.shift() : null;
-          current.resources.push({ label: line, url });
-        }
-        continue;
-      }
-
       // Skip "Pretest" como header (es el nombre de la carpeta que contiene PRETEST + recursos).
       if (/^Pretest$/i.test(line)) continue;
 
-      // Nuevo tema.
-      pushCurrent();
-      current = { title: line, resources: [] };
-      const nm = line.match(/^(\d+)\.\s*(.+)$/);
-      if (nm) { current.num = parseInt(nm[1], 10); current.title = nm[2]; }
-      current.url = linkMap.get(line) || null;
+      // Nuevo tema: SOLO líneas numeradas "N. Título" (acepta "10.Protección" sin espacio).
+      // Las cabeceras de recurso (Vídeo, Pdf, Podcast, Glosario, etc.) NO llevan número, así
+      // que no dependemos de una lista blanca de labels que el campus cambia seguido.
+      const nm = line.match(/^(\d+)\s*\.\s*(.+)$/);
+      if (nm) {
+        pushCurrent();
+        current = { num: parseInt(nm[1], 10), title: nm[2].trim(), resources: [] };
+        current.url = linkMap.get(line) || null;
+        continue;
+      }
+
+      // Cualquier otra línea dentro de un tema es un recurso (Vídeo, Pdf, Podcast, etc.).
+      // Consumir la próxima URL de la queue para este label. Si se agotan (recurso bloqueado
+      // sin link en el DOM), cae a null. Así cada tema toma SU propia URL, no la del T1.
+      if (current) {
+        const queue = linkQueueByText.get(line);
+        const url = (queue && queue.length) ? queue.shift() : null;
+        current.resources.push({ label: line, url });
+      }
     }
     pushCurrent();
 
