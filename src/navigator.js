@@ -218,11 +218,13 @@ async function dumpDebug(page, tag) {
   }
 }
 
+// Devuelve true/false (NUNCA tira) para que gotoTemario pueda reintentar. La navegación del
+// campus es racy: tras entrar al curso auto-redirige al temario con timing variable.
 async function goToTemarioFromCampus(page) {
   console.log('🧭 Buscando Temario desde Convocatorias...');
 
-  if (!isConvocatoriasPage(page.url())) {
-    await page.goto(HOME_URL, { waitUntil: 'domcontentloaded' });
+  if (!isConvocatoriasPage(page.url()) && !isTemarioPage(page.url())) {
+    await page.goto(HOME_URL, { waitUntil: 'domcontentloaded' }).catch(() => null);
     await page.waitForTimeout(2500);
   }
 
@@ -232,48 +234,42 @@ async function goToTemarioFromCampus(page) {
     page.locator('a[href*="FALConvocatoriaEntrar.aspx"]'),
     page.locator('li.micurso a').first(),
   ], 5000);
+  if (enteredCourse) await page.waitForTimeout(3500);
 
-  if (!enteredCourse) {
-    await dumpDebug(page, 'convocatorias');
-    throw new Error('No se pudo entrar a una convocatoria. Revisá el HTML/screenshot volcado en dumps/.');
-  }
-  await page.waitForTimeout(3500);
-
-  // Tras entrar al curso el campus auto-navega al temario (FALTemario.aspx?modo=init), pero el
-  // redirect puede tardar de forma variable. En vez de adivinar el tiempo, si no llegamos solos
-  // vamos DIRECTO a la URL del temario (ya tenemos la convocatoria en contexto de sesión).
+  // Esperar el auto-redirect al temario; si no llega a tiempo, ir DIRECTO a la URL del temario.
   await page.waitForURL(/FALTemario\.aspx/i, { timeout: 6000 }).catch(() => null);
   if (!isTemarioPage(page.url())) {
     await page.goto(TEMARIO_URL, { waitUntil: 'domcontentloaded' }).catch(() => null);
+    await page.waitForTimeout(1500);
+  }
+  // Fallback: alguna landing antigua con link "Temario".
+  if (!isTemarioPage(page.url())) {
+    await clickFirstVisible(page, [
+      page.getByRole('link', { name: /Temario/i }),
+      page.locator('a:has-text("Temario")'),
+      page.getByText('Temario', { exact: true }),
+    ], 4000);
+    await page.waitForTimeout(2000);
   }
   if (isTemarioPage(page.url())) {
-    // Esperar que la página quede estable: el temario hace redirects/JS que destruyen el
-    // contexto si scaneamos demasiado pronto ("Execution context was destroyed").
+    // Estabilizar: el temario hace redirects/JS que destruyen el contexto si scaneamos pronto.
     await page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => null);
     await page.waitForTimeout(2000);
     return true;
   }
-
-  // Fallback final: alguna landing antigua con link "Temario".
-  const openedTemario = await clickFirstVisible(page, [
-    page.getByRole('link', { name: /Temario/i }),
-    page.locator('a:has-text("Temario")'),
-    page.getByText('Temario', { exact: true }),
-  ], 5000);
-
-  if (!openedTemario) {
-    await dumpDebug(page, 'temario-no-encontrado');
-    throw new Error(`No se encontró link "Temario" dentro del curso. URL: ${page.url()}`);
-  }
-  await page.waitForTimeout(4000);
-
-  return isTemarioPage(page.url());
+  return false;
 }
 
 async function gotoTemario(page) {
   if (isTemarioPage(page.url())) return;
-  const ok = await goToTemarioFromCampus(page);
-  if (!ok) throw new Error(`No se llegó al temario. URL: ${page.url()}`);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (await goToTemarioFromCampus(page)) return;
+    console.log(`   ⚠️ Reintento de navegación al temario (${attempt}/3)...`);
+    await page.goto(HOME_URL, { waitUntil: 'domcontentloaded' }).catch(() => null);
+    await page.waitForTimeout(2000);
+  }
+  await dumpDebug(page, 'temario-no-encontrado');
+  throw new Error(`No se llegó al temario tras 3 intentos. URL: ${page.url()}`);
 }
 
 async function clickExpandirTodo(page) {
