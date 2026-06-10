@@ -4,6 +4,7 @@
   "description": "Automatización de estudio en Techtitute orquestada por Claude Code",
   "main": "src/index.js",
   "scripts": {
+    "test": "node --test",
     "login": "node src/navigator.js login",
     "extract": "node src/navigator.js extract-modules",
     "dump": "node src/navigator.js dump-page",

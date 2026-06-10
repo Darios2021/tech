@@ -11,6 +11,10 @@ flashcards/
 memory/
 memory.json
 
+# Artefactos del scheduler (generados / estado de runtime)
+plan.json
+scheduler-state.json
+
 # Claude Code local (permisos personales)
 .claude/settings.local.json
 
