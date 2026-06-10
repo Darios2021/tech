@@ -239,6 +239,13 @@ async function goToTemarioFromCampus(page) {
   }
   await page.waitForTimeout(3500);
 
+  // El campus a veces entra directo al temario (FALTemario.aspx?modo=init) sin pasar
+  // por una landing con link "Temario". Si ya estamos en el temario, no busques el link.
+  if (isTemarioPage(page.url())) {
+    await page.waitForTimeout(1500);
+    return true;
+  }
+
   const openedTemario = await clickFirstVisible(page, [
     page.getByRole('link', { name: /Temario/i }),
     page.locator('a:has-text("Temario")'),
@@ -288,7 +295,7 @@ async function clickContraerTodo(page) {
 }
 
 async function clickModuleHeader(page, moduleNum) {
-  const loc = page.getByText(new RegExp(`^Módulo\\s+${moduleNum}\\.`, 'i')).first();
+  const loc = page.getByText(new RegExp(`^M[oó]dulo\\s+${moduleNum}\\s*[.:]`, 'i')).first();
   await loc.waitFor({ state: 'visible', timeout: 5000 });
   await loc.click();
   await page.waitForTimeout(800);
@@ -296,7 +303,7 @@ async function clickModuleHeader(page, moduleNum) {
 
 async function scanModuleProgress(page, moduleNum) {
   return page.evaluate((num) => {
-    const re = new RegExp(`^Módulo\\s+${num}\\.`, 'i');
+    const re = new RegExp(`^M[oó]dulo\\s+${num}\\s*[.:]`, 'i');
     const all = Array.from(document.querySelectorAll('a, span, div, li'));
     const header = all.find(el => {
       const txt = (el.textContent || '').trim();
@@ -385,7 +392,7 @@ async function scanModuleProgress(page, moduleNum) {
     };
 
     for (const line of lines) {
-      if (/^Módulo\s+\d+\./i.test(line)) continue;
+      if (/^M[oó]dulo\s+\d+\s*[.:]/i.test(line)) continue;
 
       // PRETEST: recurso opcional, NO cuenta como examen del tema. Lo adjunto al tema actual.
       if (/^Examen:\s*PRETEST/i.test(line)) {
@@ -471,7 +478,7 @@ async function scanModuleProgress(page, moduleNum) {
 
 async function listModuleNumbers(page) {
   return page.evaluate(() => {
-    const re = /^Módulo\s+(\d+)\./i;
+    const re = /^M[oó]dulo\s+(\d+)\s*[.:]/i;
     const set = new Set();
     for (const el of document.querySelectorAll('a, span, div, li')) {
       const txt = (el.textContent || '').trim();
@@ -485,7 +492,7 @@ async function listModuleNumbers(page) {
 async function extractModules(page) {
   await clickContraerTodo(page);
   return page.evaluate(() => {
-    const re = /^Módulo\s+(\d+)\.\s*(.+)$/i;
+    const re = /^M[oó]dulo\s+(\d+)\s*[.:]\s*(.+)$/i;
     const found = new Map();
     for (const el of document.querySelectorAll('a, span, div, li')) {
       const txt = (el.textContent || '').trim();
@@ -1419,8 +1426,8 @@ async function cmdOpenModule(numArg) {
     await gotoTemario(page);
     await clickExpandirTodo(page);
     const clicked = await clickFirstVisible(page, [
-      page.getByText(new RegExp(`^Módulo\\s+${num}\\b`, 'i')),
-      page.locator(`a:has-text("Módulo ${num}")`),
+      page.getByText(new RegExp(`^M[oó]dulo\\s+${num}\\b`, 'i')),
+      page.locator(`a:has-text("Modulo ${num}")`),
     ], 5000);
     if (!clicked) throw new Error(`No se encontró Módulo ${num}`);
     await page.waitForTimeout(4000);
