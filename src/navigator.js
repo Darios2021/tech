@@ -314,8 +314,26 @@ async function clickModuleHeader(page, moduleNum) {
   await page.waitForTimeout(800);
 }
 
+// El temario hace redirects/reflows tardíos que destruyen el contexto del page.evaluate
+// ("Execution context was destroyed"). Reintentamos esperando que la página se estabilice.
+// Imprescindible para correr desatendido sin fallos intermitentes.
+async function evalWithRetry(page, fn, arg, tries = 4) {
+  let lastErr;
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await page.evaluate(fn, arg);
+    } catch (e) {
+      lastErr = e;
+      if (!/Execution context was destroyed|because of a navigation|frame .*detached|Target closed/i.test(e.message || '')) throw e;
+      await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => null);
+      await page.waitForTimeout(1500);
+    }
+  }
+  throw lastErr;
+}
+
 async function scanModuleProgress(page, moduleNum) {
-  return page.evaluate((num) => {
+  return evalWithRetry(page, (num) => {
     const re = new RegExp(`^M[oó]dulo\\s+${num}\\s*[.:]`, 'i');
     const all = Array.from(document.querySelectorAll('a, span, div, li'));
     const header = all.find(el => {
@@ -502,7 +520,7 @@ async function scanModuleProgress(page, moduleNum) {
 }
 
 async function listModuleNumbers(page) {
-  return page.evaluate(() => {
+  return evalWithRetry(page, () => {
     const re = /^M[oó]dulo\s+(\d+)\s*[.:]/i;
     const set = new Set();
     for (const el of document.querySelectorAll('a, span, div, li')) {
