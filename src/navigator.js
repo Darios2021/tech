@@ -1124,8 +1124,8 @@ async function cmdAssistExam(modArg, topArg) {
 async function cmdFillExam(modArg, topArg, modeArg) {
   const moduleNum = parseInt(modArg, 10);
   const topicNum = parseInt(topArg, 10);
-  const mode = (modeArg || 'review').toLowerCase(); // 'review' (no submit) | 'submit'
-  if (!moduleNum || !topicNum) throw new Error('Uso: fill-exam <modulo> <tema> [review|submit]');
+  const mode = (modeArg || 'review').toLowerCase(); // 'dry' (aplica, nunca entrega) | 'review' (ENTER→entrega) | 'submit'
+  if (!moduleNum || !topicNum) throw new Error('Uso: fill-exam <modulo> <tema> [dry|review|submit]');
   const code = `M${moduleNum}T${topicNum}`;
 
   const answersPath = path.join(__dirname, '..', 'exams', `respuestas-${code}.json`);
@@ -1304,13 +1304,20 @@ async function cmdFillExam(modArg, topArg, modeArg) {
     await page.screenshot({ path: shot, fullPage: true });
     console.log(`📸 ${shot}`);
 
-    if (mode === 'submit' && applied < answers.length) {
-      console.log(`🛑 ABORT submit: solo ${applied}/${answers.length} respuestas aplicadas. No entrego examen incompleto.`);
+    // BLINDAJE anti-entrega-en-0/incompleta. Aplica a CUALQUIER modo que entregue (submit y review).
+    // Bug previo: 'applied < answers.length' no cubría answers.length===0 (0<0 es false) → entregaba vacío → nota 0.
+    const wouldSubmit = mode === 'submit' || mode === 'review';
+    if (wouldSubmit && (answers.length === 0 || applied === 0 || checkedCount === 0)) {
+      console.log(`🛑 ABORT: 0 respuestas para entregar (answers=${answers.length}, applied=${applied}, marcados=${checkedCount}). NO entrego examen vacío.`);
+      return { code, applied, missed: missed.length, mode, aborted: 'zero-answers' };
+    }
+    if (wouldSubmit && applied < answers.length) {
+      console.log(`🛑 ABORT: solo ${applied}/${answers.length} respuestas aplicadas. No entrego examen incompleto.`);
       console.log('   Revisá el screenshot, corregí el schema/respuestas, y volvé a correr fill-exam.');
       return { code, applied, missed: missed.length, mode, aborted: 'incomplete-answers' };
     }
-    if (mode === 'submit' && checkedCount < answers.length) {
-      console.log(`🛑 ABORT submit: DOM muestra ${checkedCount} marcados pero hay ${answers.length} respuestas. Discrepancia.`);
+    if (wouldSubmit && checkedCount < answers.length) {
+      console.log(`🛑 ABORT: DOM muestra ${checkedCount} marcados pero hay ${answers.length} respuestas. Discrepancia.`);
       return { code, applied, missed: missed.length, mode, aborted: 'dom-mismatch' };
     }
 
@@ -1357,6 +1364,11 @@ async function cmdFillExam(modArg, topArg, modeArg) {
       if (!navigated) {
         console.log('⚠️ La página NO navegó. El examen probablemente NO se entregó. Revisá el screenshot.');
       }
+    } else if (mode === 'dry') {
+      console.log('\n👉 MODO DRY: respuestas aplicadas. NO se entrega y NO se toca el botón "Entregar".');
+      console.log(`👉 ${applied}/${answers.length} aplicadas · ${checkedCount} marcadas en el DOM. Revisalas en la ventana.`);
+      console.log('👉 Si está todo OK, entregá VOS manualmente en la ventana. ENTER acá solo cierra el navegador (no entrega).');
+      await waitEnter('ENTER para cerrar (no entrega): ');
     } else {
       console.log('\n👉 Respuestas aplicadas pero NO entregadas (modo review).');
       console.log('👉 Revisá el navegador. Cuando estés listo, presioná ENTER acá para entregar automáticamente.');
