@@ -239,13 +239,22 @@ async function goToTemarioFromCampus(page) {
   }
   await page.waitForTimeout(3500);
 
-  // El campus a veces entra directo al temario (FALTemario.aspx?modo=init) sin pasar
-  // por una landing con link "Temario". Si ya estamos en el temario, no busques el link.
+  // Tras entrar al curso el campus auto-navega al temario (FALTemario.aspx?modo=init), pero el
+  // redirect puede tardar de forma variable. En vez de adivinar el tiempo, si no llegamos solos
+  // vamos DIRECTO a la URL del temario (ya tenemos la convocatoria en contexto de sesión).
+  await page.waitForURL(/FALTemario\.aspx/i, { timeout: 6000 }).catch(() => null);
+  if (!isTemarioPage(page.url())) {
+    await page.goto(TEMARIO_URL, { waitUntil: 'domcontentloaded' }).catch(() => null);
+  }
   if (isTemarioPage(page.url())) {
-    await page.waitForTimeout(1500);
+    // Esperar que la página quede estable: el temario hace redirects/JS que destruyen el
+    // contexto si scaneamos demasiado pronto ("Execution context was destroyed").
+    await page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => null);
+    await page.waitForTimeout(2000);
     return true;
   }
 
+  // Fallback final: alguna landing antigua con link "Temario".
   const openedTemario = await clickFirstVisible(page, [
     page.getByRole('link', { name: /Temario/i }),
     page.locator('a:has-text("Temario")'),
@@ -253,6 +262,7 @@ async function goToTemarioFromCampus(page) {
   ], 5000);
 
   if (!openedTemario) {
+    await dumpDebug(page, 'temario-no-encontrado');
     throw new Error(`No se encontró link "Temario" dentro del curso. URL: ${page.url()}`);
   }
   await page.waitForTimeout(4000);
@@ -274,7 +284,10 @@ async function clickExpandirTodo(page) {
     page.locator('a:has-text("Expandir todo")'),
   ], 2500);
   if (ok) {
-    await page.waitForTimeout(3000);
+    // "Expandir todo" dispara una recarga del temario. Hay que esperar a que termine antes de
+    // scanear, o el page.evaluate del scan muere con "Execution context was destroyed".
+    await page.waitForLoadState('networkidle', { timeout: 12000 }).catch(() => null);
+    await page.waitForTimeout(2500);
     console.log('📂 Expandir todo OK');
   }
   return ok;
@@ -322,7 +335,11 @@ async function scanModuleProgress(page, moduleNum) {
     const links = [];
     for (const a of container.querySelectorAll('a[href]')) {
       const t = (a.textContent || '').trim();
-      if (!t) continue;
+      // Los anchors de examen NO tienen texto: el código va en el atributo title
+      // (ej: title="Test de evaluación M16T6", "PRETEST - M10T1", "Pretest M16T6").
+      // Antes el `if (!t) continue` los descartaba → examUrl quedaba null.
+      const title = (a.getAttribute('title') || '').trim();
+      if (!t && !title) continue;
       // Texto del ancestro más cercano que sea contenedor de fila/item
       let ctx = '';
       let el = a;
@@ -335,7 +352,7 @@ async function scanModuleProgress(page, moduleNum) {
           if (txt.length > t.length + 3) { ctx = txt; break; }
         }
       }
-      links.push({ text: t, href: a.href, context: ctx });
+      links.push({ text: t, title, href: a.href, context: ctx });
     }
     // Lista de URLs por texto, en orden DOM (para consumir secuencialmente por tema).
     // Fix: antes era un Map con solo la primera URL; eso hacía que todos los temas del módulo
@@ -357,27 +374,34 @@ async function scanModuleProgress(page, moduleNum) {
       }
       if (!code) return null;
 
-      const reTest = new RegExp(`Examen:\\s*TEST\\s*[-–]?\\s*${code}\\b`, 'i');
-      const rePretest = new RegExp(`Examen:\\s*PRETEST\\s*[-–]?\\s*${code}\\b`, 'i');
+      // El código del examen vive en el title del <a>. El examen REAL es "Test de evaluación MnTm"
+      // o "TEST - MnTm"; el PRETEST es "PRETEST - MnTm" / "Pretest MnTm". href tipo
+      // FALTemarioTestConfirmar.aspx?IDTest=<id>. Distinguimos por presencia de "pretest".
+      const reCode = new RegExp(`\\b${code}\\b`, 'i');
+      const isPre = s => /pretest/i.test(s || '');
+      const hasTest = s => /test/i.test(s || '');
 
       if (kind === 'TEST') {
-        // Priorizar match por texto del propio <a> (ej: "Examen: TEST - M14T2").
-        const byText = links.find(l => reTest.test(l.text) && !rePretest.test(l.text));
+        // Por title del propio <a> (caso actual). Excluir pretest.
+        const byTitle = links.find(l => reCode.test(l.title) && hasTest(l.title) && !isPre(l.title));
+        if (byTitle) return byTitle.href;
+        // Fallback formato viejo: texto del <a> "Examen: TEST - M14T2".
+        const reTestTxt = new RegExp(`TEST\\s*[-–]?\\s*${code}\\b`, 'i');
+        const byText = links.find(l => reTestTxt.test(l.text) && !isPre(l.text));
         if (byText) return byText.href;
-        // Fallback por contexto DOM, pero exigir que el texto del link NO sea de otro recurso.
-        const byCtx = links.find(l => reTest.test(l.context) && !rePretest.test(l.text) && !/Pretest/i.test(l.text) && /Examen/i.test(l.text));
-        if (byCtx) return byCtx.href;
-        return null; // NO caer en PRETEST ni en "Materiales complementarios"
+        // Último recurso: contexto DOM de fila que mencione TEST y no PRETEST.
+        const byCtx = links.find(l => reTestTxt.test(l.context) && !isPre(l.text) && !isPre(l.context));
+        return byCtx ? byCtx.href : null; // NO caer en PRETEST
       }
       if (kind === 'PRETEST') {
-        const byText = links.find(l => rePretest.test(l.text));
-        if (byText) return byText.href;
-        const byCtx = links.find(l => rePretest.test(l.context) && /Examen/i.test(l.text));
-        if (byCtx) return byCtx.href;
-        return null;
+        const byTitle = links.find(l => reCode.test(l.title) && isPre(l.title));
+        if (byTitle) return byTitle.href;
+        const rePreTxt = new RegExp(`PRETEST\\s*[-–]?\\s*${code}\\b`, 'i');
+        const byText = links.find(l => rePreTxt.test(l.text));
+        return byText ? byText.href : null;
       }
-      // sin kind: cualquier link con el código
-      const any = links.find(l => l.text.includes(code) || l.context.includes(code));
+      // sin kind: cualquier link con el código (title o texto o contexto)
+      const any = links.find(l => reCode.test(l.title) || l.text.includes(code) || l.context.includes(code));
       return any ? any.href : null;
     }
 
