@@ -210,15 +210,24 @@ function buildPlan({ pending, seed = 20260528, from, to = '2026-09-08' }) {
 /**
  * Core "should I run a topic right now?" decision.
  *
+ * Order of gates: outside-window → backoff → no-plan-today → quota-met-today
+ * → too-soon (spacing) → ready. The cheapest/most-common reasons come first.
+ *
  * @param {object} opts
  * @param {{ days: Array<{date:string, items:Array<{examCode:string,grade:number}>}> }} opts.plan
- * @param {{ submitted: string[], skipped: string[], history: any[] }} opts.state
+ * @param {{ submitted: string[], skipped: string[], history: any[], backoffUntil?: string|null }} opts.state
  * @param {Date} opts.now
- * @returns {{ run: boolean, reason: string, examCode?: string, grade?: number }}
+ * @param {number} [opts.minGapMinutes=90] - Minimum gap between two exams the same day (verisimilitude)
+ * @returns {{ run: boolean, reason: string, examCode?: string, grade?: number, nextEligibleAt?: string }}
  */
-function decideTick({ plan, state, now }) {
+function decideTick({ plan, state, now, minGapMinutes = 90 }) {
   if (!isWithinWindow(now)) {
     return { run: false, reason: 'outside-window' };
+  }
+
+  // After a failure we hold off until backoffUntil to avoid hammering a broken campus/session.
+  if (state.backoffUntil && now.getTime() < new Date(state.backoffUntil).getTime()) {
+    return { run: false, reason: 'backoff', nextEligibleAt: state.backoffUntil };
   }
 
   const todayStr = toLocalDateStr(now);
@@ -237,7 +246,77 @@ function decideTick({ plan, state, now }) {
     return { run: false, reason: 'quota-met-today' };
   }
 
+  // Spacing: if a topic was already attempted TODAY less than minGapMinutes ago, wait.
+  // Only today's attempts count — yesterday's late attempt must not gate this morning.
+  const todayAttempts = (state.history || []).filter(
+    h => h.at && toLocalDateStr(new Date(h.at)) === todayStr
+  );
+  if (todayAttempts.length > 0) {
+    const lastAt = Math.max(...todayAttempts.map(h => new Date(h.at).getTime()));
+    const gapMs = minGapMinutes * 60000;
+    if (now.getTime() - lastAt < gapMs) {
+      return { run: false, reason: 'too-soon', nextEligibleAt: new Date(lastAt + gapMs).toISOString() };
+    }
+  }
+
   return { run: true, reason: 'ready', examCode: next.examCode, grade: next.grade };
+}
+
+/**
+ * Pure state transition after a tick attempt. Returns a NEW state (no mutation).
+ * - Success ('ok'|'submitted') → add to submitted (once), clear backoff.
+ * - Failure (anything else, e.g. 'aborted'|'failed') → keep out of submitted so it
+ *   retries, and set backoffUntil = at + backoffMinutes.
+ * The history entry is always appended.
+ *
+ * @param {{ submitted: string[], skipped: string[], history: any[], backoffUntil?: string|null }} state
+ * @param {object} outcome
+ * @param {string} outcome.examCode
+ * @param {number} outcome.grade
+ * @param {string} outcome.result - 'ok'|'submitted' for success, otherwise a failure label
+ * @param {string} outcome.at - ISO timestamp of the attempt
+ * @param {number} [outcome.backoffMinutes=30]
+ * @returns {object} new state
+ */
+function recordResult(state, { examCode, grade, result, at, backoffMinutes = 30 }) {
+  const ok = result === 'ok' || result === 'submitted';
+  const submitted = ok && !state.submitted.includes(examCode)
+    ? [...state.submitted, examCode]
+    : [...state.submitted];
+  const history = [...(state.history || []), { examCode, grade, result, at }];
+  const backoffUntil = ok
+    ? null
+    : new Date(new Date(at).getTime() + backoffMinutes * 60000).toISOString();
+
+  return {
+    ...state,
+    submitted,
+    skipped: [...(state.skipped || [])],
+    history,
+    backoffUntil,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive safety margin
+// ---------------------------------------------------------------------------
+
+/**
+ * Seconds to reserve before the exam timer runs out — the point at which the bot
+ * stops trying to submit on its own and hands the exam to Mike (with answers) via
+ * Telegram, leaving him time to finish by hand.
+ *
+ * margin = max(120, min(600, round(0.35 * remainingSec)))
+ *   - floor 120s: the original anti-zero guard (never submit with < 2 min left)
+ *   - ceiling 600s: the 10-min cushion Mike asked for
+ *   - 35% of the timer: so short exams don't hand off almost everything
+ *
+ * @param {number} remainingSec - seconds left on the exam when it was opened
+ * @returns {number} margin in seconds
+ */
+function computeSafetyMargin(remainingSec) {
+  if (!Number.isFinite(remainingSec) || remainingSec <= 0) return 120;
+  return Math.max(120, Math.min(600, Math.round(0.35 * remainingSec)));
 }
 
 // ---------------------------------------------------------------------------
@@ -254,5 +333,7 @@ module.exports = {
   dailyQuota,
   buildPlan,
   decideTick,
+  recordResult,
+  computeSafetyMargin,
   toLocalDateStr,
 };

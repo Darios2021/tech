@@ -13,6 +13,8 @@ const {
   dailyQuota,
   buildPlan,
   decideTick,
+  recordResult,
+  computeSafetyMargin,
   toLocalDateStr,
 } = require('../src/scheduler-core');
 
@@ -415,6 +417,143 @@ describe('decideTick', () => {
     const result = decideTick({ plan: fakePlan, state, now });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'quota-met-today');
+  });
+
+  // --- Spacing: don't fire two exams back-to-back (verisimilitude) ---
+  test('too-soon when last today attempt is within minGapMinutes', () => {
+    const now = makeDate('2026-06-10', 17);
+    // last attempt 30 min ago, default gap 90 → too soon
+    const at = new Date(now.getTime() - 30 * 60000).toISOString();
+    const state = { submitted: ['M1T1'], skipped: [], history: [{ examCode: 'M1T1', grade: 9, result: 'ok', at }] };
+    const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'too-soon');
+  });
+
+  test('runs again once the gap has elapsed', () => {
+    const now = makeDate('2026-06-10', 19);
+    const at = new Date(now.getTime() - 100 * 60000).toISOString(); // 100 min ago > 90
+    const state = { submitted: ['M1T1'], skipped: [], history: [{ examCode: 'M1T1', grade: 9, result: 'ok', at }] };
+    const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.examCode, 'M1T2');
+  });
+
+  test('first exam of the day has no gap to wait for', () => {
+    const now = makeDate('2026-06-10', 15);
+    const state = { submitted: [], skipped: [], history: [] };
+    const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.examCode, 'M1T1');
+  });
+
+  test("yesterday's attempt does not block today's spacing", () => {
+    const now = makeDate('2026-06-11', 16); // 2026-06-11 has M1T3
+    const at = new Date(now.getTime() - 10 * 60000).toISOString(); // 10 min ago but...
+    // ...the attempt is recorded as yesterday's date, so it shouldn't gate today
+    const yAt = '2026-06-10T22:00:00';
+    const state = { submitted: ['M1T1', 'M1T2'], skipped: [], history: [{ examCode: 'M1T2', grade: 8, result: 'ok', at: yAt }] };
+    const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.examCode, 'M1T3');
+  });
+
+  // --- Backoff: after a failure, hold off until backoffUntil ---
+  test('backoff blocks running while now < backoffUntil', () => {
+    const now = makeDate('2026-06-10', 17);
+    const backoffUntil = new Date(now.getTime() + 20 * 60000).toISOString();
+    const state = { submitted: [], skipped: [], history: [], backoffUntil };
+    const result = decideTick({ plan: fakePlan, state, now });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'backoff');
+  });
+
+  test('backoff clears once now passes backoffUntil', () => {
+    const now = makeDate('2026-06-10', 17);
+    const backoffUntil = new Date(now.getTime() - 1 * 60000).toISOString(); // 1 min ago
+    const state = { submitted: [], skipped: [], history: [], backoffUntil };
+    const result = decideTick({ plan: fakePlan, state, now });
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.examCode, 'M1T1');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// recordResult
+// ---------------------------------------------------------------------------
+describe('recordResult', () => {
+  const base = { submitted: [], skipped: [], history: [] };
+  const at = '2026-06-10T17:30:00';
+
+  test('does not mutate the input state', () => {
+    const out = recordResult(base, { examCode: 'M1T1', grade: 9, result: 'ok', at });
+    assert.notStrictEqual(out, base);
+    assert.strictEqual(base.submitted.length, 0);
+    assert.strictEqual(base.history.length, 0);
+  });
+
+  test('success adds to submitted and appends history', () => {
+    const out = recordResult(base, { examCode: 'M1T1', grade: 9, result: 'ok', at });
+    assert.deepStrictEqual(out.submitted, ['M1T1']);
+    assert.strictEqual(out.history.length, 1);
+    assert.deepStrictEqual(out.history[0], { examCode: 'M1T1', grade: 9, result: 'ok', at });
+  });
+
+  test('success clears any prior backoff', () => {
+    const withBackoff = { ...base, backoffUntil: '2026-06-10T18:00:00' };
+    const out = recordResult(withBackoff, { examCode: 'M1T1', grade: 9, result: 'ok', at });
+    assert.strictEqual(out.backoffUntil, null);
+  });
+
+  test('failure does NOT add to submitted but records history', () => {
+    const out = recordResult(base, { examCode: 'M1T1', grade: 9, result: 'aborted', at });
+    assert.strictEqual(out.submitted.length, 0);
+    assert.strictEqual(out.history.length, 1);
+    assert.strictEqual(out.history[0].result, 'aborted');
+  });
+
+  test('failure sets backoffUntil = at + backoffMinutes', () => {
+    const out = recordResult(base, { examCode: 'M1T1', grade: 9, result: 'failed', at, backoffMinutes: 30 });
+    const expected = new Date(new Date(at).getTime() + 30 * 60000).toISOString();
+    assert.strictEqual(out.backoffUntil, expected);
+  });
+
+  test('does not double-add an examCode already submitted', () => {
+    const prior = { submitted: ['M1T1'], skipped: [], history: [] };
+    const out = recordResult(prior, { examCode: 'M1T1', grade: 9, result: 'ok', at });
+    assert.deepStrictEqual(out.submitted, ['M1T1']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// computeSafetyMargin
+// ---------------------------------------------------------------------------
+describe('computeSafetyMargin', () => {
+  test('30-min exam reserves the full 10-min ceiling', () => {
+    assert.strictEqual(computeSafetyMargin(1800), 600);
+  });
+
+  test('45-min exam stays capped at the 10-min ceiling', () => {
+    assert.strictEqual(computeSafetyMargin(2700), 600);
+  });
+
+  test('12-min exam reserves ~35% (252s), not the full 10 min', () => {
+    assert.strictEqual(computeSafetyMargin(720), 252);
+  });
+
+  test('short exam never drops below the 120s anti-zero floor', () => {
+    assert.strictEqual(computeSafetyMargin(300), 120); // 35%=105 < floor
+    assert.strictEqual(computeSafetyMargin(60), 120);
+  });
+
+  test('a mid exam scales linearly at 35%', () => {
+    assert.strictEqual(computeSafetyMargin(1000), 350);
+  });
+
+  test('non-finite or non-positive input falls back to the floor', () => {
+    assert.strictEqual(computeSafetyMargin(0), 120);
+    assert.strictEqual(computeSafetyMargin(null), 120);
+    assert.strictEqual(computeSafetyMargin(undefined), 120);
   });
 });
 

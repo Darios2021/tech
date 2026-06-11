@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+'use strict';
+
+// Scheduler tick — the unattended driver's single step. Windows Task Scheduler
+// fires this every ~30 min during the study window. It is cheap when there's
+// nothing to do (no Claude, no browser) and only escalates to a real exam run
+// when decideTick says so AND the Telegram rescue net is alive.
+//
+// Usage: node scripts/tick.js [--dry] [--now <ISO>]
+//   --dry : run all the decision/notify logic but DO NOT invoke Claude / open an exam.
+
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { decideTick, recordResult } = require('../src/scheduler-core');
+const { telegramHealthcheck, telegramSend, formatRescueMessage } = require('../src/notify');
+
+const REPO_ROOT = path.join(__dirname, '..');
+const PLAN_PATH = path.join(REPO_ROOT, 'plan.json');
+const STATE_PATH = path.join(REPO_ROOT, 'scheduler-state.json');
+
+// ---------------------------------------------------------------------------
+// Arg parsing
+// ---------------------------------------------------------------------------
+const argv = process.argv.slice(2);
+const DRY = argv.includes('--dry');
+const nowArg = (() => {
+  const i = argv.indexOf('--now');
+  return i !== -1 ? argv[i + 1] : null;
+})();
+const NOW = nowArg ? new Date(nowArg) : new Date();
+
+function log(msg) {
+  console.log(`[tick ${NOW.toISOString()}] ${msg}`);
+}
+
+// ---------------------------------------------------------------------------
+// State + plan IO
+// ---------------------------------------------------------------------------
+function loadPlan() {
+  return JSON.parse(fs.readFileSync(PLAN_PATH, 'utf8'));
+}
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+  } catch {
+    return { submitted: [], skipped: [], history: [], backoffUntil: null };
+  }
+}
+function saveState(s) {
+  fs.writeFileSync(STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+}
+
+function loadDoResult(code) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'dumps', `do-result-${code}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// Answers for the rescue message: prefer the grade-adjusted sentinel, fall back
+// to the raw (grade-10) answers, so Mike always gets something to type.
+function loadRescueAnswers(code) {
+  const dir = path.join(REPO_ROOT, 'exams');
+  for (const name of [`respuestas-${code}.submit.json`, `respuestas-${code}.json`]) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const arr = doc.answers || doc.respuestas || [];
+      if (Array.isArray(arr) && arr.length) return arr;
+    } catch { /* try next */ }
+  }
+  return [];
+}
+
+function loadTitle(code) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'dumps', `exam-${code}.json`), 'utf8'));
+    return doc.topicTitle || '';
+  } catch {
+    return '';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Claude headless invocation (the only step that opens a real exam)
+// ---------------------------------------------------------------------------
+function runExamHeadless(code, grade) {
+  const m = code.match(/^M(\d+)T(\d+)$/);
+  if (!m) return { ok: false, reason: `bad-code:${code}` };
+  const [, mod, top] = m;
+
+  // Permissions: a dedicated allowlist settings file + PreToolUse hook (Phase 2b-iii)
+  // keeps this constrained. If a command falls outside it, the hook denies and the
+  // run aborts (no hanging) — the failure surfaces as a missing/aborted do-result.
+  const settings = path.join(REPO_ROOT, '.claude', 'scheduler-settings.json');
+  const args = ['-p', `/hacer-tema ${mod} ${top} ${grade}`];
+  if (fs.existsSync(settings)) args.push('--settings', settings);
+
+  log(`→ claude ${args.join(' ')}`);
+  const res = spawnSync('claude', args, {
+    cwd: REPO_ROOT,
+    shell: true,
+    encoding: 'utf8',
+    timeout: 55 * 60 * 1000, // generous: exam timer + answering
+  });
+  if (res.error) return { ok: false, reason: res.error.message };
+  return { ok: res.status === 0, status: res.status, stdout: res.stdout, stderr: res.stderr };
+}
+
+// ---------------------------------------------------------------------------
+// Rescue notification
+// ---------------------------------------------------------------------------
+async function notifyRescue(code, reason, remainingSec) {
+  const answers = loadRescueAnswers(code);
+  const title = loadTitle(code);
+  const text = formatRescueMessage({ code, title, reason, remainingSec, answers });
+  const r = await telegramSend(text);
+  log(`rescate Telegram: ${r.ok ? 'enviado' : `FALLÓ (${r.reason})`}`);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+(async () => {
+  const plan = loadPlan();
+  let state = loadState();
+
+  const decision = decideTick({ plan, state, now: NOW });
+  if (!decision.run) {
+    log(`sin acción: ${decision.reason}${decision.nextEligibleAt ? ` (próximo: ${decision.nextEligibleAt})` : ''}`);
+    return;
+  }
+
+  const { examCode, grade } = decision;
+  log(`listo para correr ${examCode} (nota objetivo ${grade})`);
+
+  // Pre-exam health-check: no live bot → no exam (we'd lose the rescue net).
+  const hc = telegramHealthcheck();
+  if (!hc.ok) {
+    log(`🛑 bot de Telegram no disponible (${hc.reason}). NO abro examen; reintento en el próximo tick.`);
+    return;
+  }
+  log(`bot Telegram OK (heartbeat ${hc.ageSec}s)`);
+
+  if (DRY) {
+    log(`DRY: invocaría /hacer-tema para ${examCode} nota ${grade}. No abro examen.`);
+    return;
+  }
+
+  // Real run.
+  const run = runExamHeadless(examCode, grade);
+  const result = loadDoResult(examCode);
+  const at = new Date().toISOString();
+
+  if (result && result.submitted === true) {
+    state = recordResult(state, { examCode, grade, result: 'ok', at });
+    saveState(state);
+    log(`✅ ${examCode} ENTREGADO. Estado actualizado.`);
+    return;
+  }
+
+  // Anything else is a failure → keep it out of submitted (retryable), backoff, rescue.
+  const reason = (result && result.aborted) || (run.ok ? 'no-result' : `claude-failed:${run.reason || run.status}`);
+  const remaining = result && result.remaining != null ? result.remaining : null;
+  state = recordResult(state, { examCode, grade, result: reason, at });
+  saveState(state);
+  log(`⚠️ ${examCode} NO entregado (${reason}). Backoff agendado. Mando rescate por Telegram.`);
+  await notifyRescue(examCode, reason, remaining);
+})();

@@ -2,6 +2,7 @@ const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
+const { computeSafetyMargin } = require('./scheduler-core');
 
 const BASE_URL = 'https://www.techtitute.com';
 const LOGIN_URL = `${BASE_URL}/campus-in/FLIIdentificarse.aspx`;
@@ -1632,8 +1633,19 @@ async function cmdDoExam(modArg, topArg, modeArg) {
   const mode = (modeArg || 'submit').toLowerCase(); // 'submit' (default) | 'dry' (no entrega)
   if (!moduleNum || !topicNum) throw new Error('Uso: do-exam <modulo> <tema> [submit|dry]');
   const code = `M${moduleNum}T${topicNum}`;
-  const SAFETY_MARGIN_S = 120; // no entregar si quedan menos de 2 min
   const POLL_MS = 3000;
+
+  // Machine-readable outcome for the scheduler wrapper (scripts/tick.js): it reads
+  // this to decide success vs. Telegram rescue. Written on every exit path.
+  const resultPath = path.join(DUMP_DIR, `do-result-${code}.json`);
+  const finish = (r) => {
+    try {
+      ensureDumpDir();
+      fs.writeFileSync(resultPath, JSON.stringify({ code, at: new Date().toISOString(), ...r }, null, 2), 'utf8');
+    } catch (_) { /* never let result-writing mask the real outcome */ }
+    return r;
+  };
+  if (fs.existsSync(resultPath)) { try { fs.unlinkSync(resultPath); } catch (_) {} }
 
   const latest = findLatestPendingJson();
   if (!latest) throw new Error('Falta dumps/pending-*.json. Corré explore-pending.');
@@ -1663,7 +1675,10 @@ async function cmdDoExam(modArg, topArg, modeArg) {
     await openExamLive(page, examUrl);
     const { target } = await pickExamFrame(page);
     const remaining0 = await readExamRemainingSeconds(page);
-    console.log(`⏱️  Tiempo restante al abrir: ${remaining0 != null ? `${remaining0}s (~${Math.floor(remaining0/60)}m)` : 'desconocido'}`);
+    // Adaptive cushion: reserve up to 10 min (35% of the timer) so a failed delivery
+    // leaves Mike time to finish by hand; never below the 120s anti-zero floor.
+    const SAFETY_MARGIN_S = computeSafetyMargin(remaining0);
+    console.log(`⏱️  Tiempo restante al abrir: ${remaining0 != null ? `${remaining0}s (~${Math.floor(remaining0/60)}m)` : 'desconocido'} | margen reservado: ${SAFETY_MARGIN_S}s`);
 
     const extracted = await extractExamQuestions(target);
     ensureDumpDir();
@@ -1673,6 +1688,7 @@ async function cmdDoExam(modArg, topArg, modeArg) {
     console.log(`📝 Preguntas detectadas: ${extracted.questionCount} → ${examFile}`);
     if (extracted.questionCount === 0) {
       await page.screenshot({ path: path.join(DUMP_DIR, `exam-${code}.png`), fullPage: true });
+      finish({ code, aborted: 'zero-questions', remaining: remaining0 });
       throw new Error('0 preguntas extraídas. NO espero respuestas. Revisá HTML/screenshot.');
     }
 
@@ -1692,7 +1708,7 @@ async function cmdDoExam(modArg, topArg, modeArg) {
       if ((remainingNow != null && remainingNow <= SAFETY_MARGIN_S) || elapsedS >= budgetS) {
         await page.screenshot({ path: path.join(DUMP_DIR, `do-${code}-timeout.png`), fullPage: true });
         console.log(`🛑 ABORT: se agotó el tiempo esperando respuestas (restante=${remainingNow}s). NO entrego.`);
-        return { code, aborted: 'timeout-waiting-answers', remaining: remainingNow };
+        return finish({ code, aborted: 'timeout-waiting-answers', remaining: remainingNow });
       }
       await page.waitForTimeout(POLL_MS);
     }
@@ -1710,26 +1726,27 @@ async function cmdDoExam(modArg, topArg, modeArg) {
     await page.screenshot({ path: path.join(DUMP_DIR, `fill-${code}-applied.png`), fullPage: true });
 
     // 4) Blindaje anti-entrega-en-0/incompleta
+    const remNow = await readExamRemainingSeconds(page);
     if (answers.length === 0 || applied === 0 || checkedCount === 0) {
       console.log(`🛑 ABORT: 0 respuestas (answers=${answers.length}, applied=${applied}, marcados=${checkedCount}). NO entrego vacío.`);
-      return { code, applied, checkedCount, aborted: 'zero-answers' };
+      return finish({ code, applied, checkedCount, aborted: 'zero-answers', remaining: remNow });
     }
     if (applied < answers.length || checkedCount < answers.length) {
       console.log(`🛑 ABORT: incompleto (aplicadas ${applied}, marcadas ${checkedCount}, esperadas ${answers.length}). NO entrego.`);
-      return { code, applied, checkedCount, aborted: 'incomplete' };
+      return finish({ code, applied, checkedCount, aborted: 'incomplete', remaining: remNow });
     }
 
     if (mode === 'dry') {
       console.log('\n👉 MODO DRY: aplicado, NO entrego. ENTER cierra (no entrega).');
       await waitEnter('ENTER para cerrar (no entrega): ');
-      return { code, applied, checkedCount, mode: 'dry' };
+      return finish({ code, applied, checkedCount, mode: 'dry' });
     }
 
     // 5) Entregar
     const sub = await submitExam(page, target, code);
     const submitted = sub.navigated && /Entregar\.aspx/i.test(sub.urlAfter);
     console.log(submitted ? '✅ Examen ENTREGADO.' : '⚠️ Entrega dudosa: revisá el screenshot.');
-    return { code, applied, checkedCount, submitted, urlAfter: sub.urlAfter };
+    return finish({ code, applied, checkedCount, submitted, urlAfter: sub.urlAfter });
   });
 }
 
