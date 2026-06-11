@@ -94,11 +94,14 @@ function runExamHeadless(code, grade) {
   // keeps this constrained. If a command falls outside it, the hook denies and the
   // run aborts (no hanging) — the failure surfaces as a missing/aborted do-result.
   const settings = path.join(REPO_ROOT, '.claude', 'scheduler-settings.json');
-  const args = ['-p', `/hacer-tema ${mod} ${top} ${grade}`];
-  if (fs.existsSync(settings)) args.push('--settings', settings);
+  // mod/top/grade are validated integers — safe to interpolate. Pass the whole
+  // command as a single string (not an args array) so shell:true doesn't trip
+  // DEP0190, and so cmd.exe — not Git Bash — runs it (no /slash path-mangling).
+  let cmd = `claude -p "/hacer-tema ${mod} ${top} ${grade}"`;
+  if (fs.existsSync(settings)) cmd += ` --settings "${settings}"`;
 
-  log(`→ claude ${args.join(' ')}`);
-  const res = spawnSync('claude', args, {
+  log(`→ ${cmd}`);
+  const res = spawnSync(cmd, {
     cwd: REPO_ROOT,
     shell: true,
     encoding: 'utf8',
