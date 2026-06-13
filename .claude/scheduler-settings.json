@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "Bash(node src/navigator.js:*)",
+      "Bash(node src/apply-grade.js:*)",
+      "Bash(pdftotext:*)",
+      "Bash(cp exams/*)",
+      "Bash(rm -rf dumps/*)",
+      "Bash(rm -f exams/*)",
+      "Read",
+      "Write",
+      "Task"
+    ]
+  }
+}

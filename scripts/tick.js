@@ -98,7 +98,11 @@ function runExamHeadless(code, grade) {
   // command as a single string (not an args array) so shell:true doesn't trip
   // DEP0190, and so cmd.exe — not Git Bash — runs it (no /slash path-mangling).
   let cmd = `claude -p "/hacer-tema ${mod} ${top} ${grade}"`;
-  if (fs.existsSync(settings)) cmd += ` --settings "${settings}"`;
+  // The candado: a dedicated allowlist + dontAsk mode auto-denies anything outside
+  // the allowlist (no hang) and overrides the global bypassPermissions default. We
+  // do NOT use --bare: it would skip the slash-command/agent discovery that
+  // /hacer-tema and the exam-support subagent rely on.
+  if (fs.existsSync(settings)) cmd += ` --settings "${settings}" --permission-mode dontAsk`;
 
   log(`→ ${cmd}`);
   const res = spawnSync(cmd, {
