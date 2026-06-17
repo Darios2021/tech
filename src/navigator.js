@@ -786,6 +786,7 @@ async function cmdDownloadTopic(modArg, topArg) {
     };
 
     const resources = [...(topic.resources || [])];
+    const resourceTimeout = Number(process.env.RESOURCE_TIMEOUT_MS) || 30000;
 
     for (const r of resources) {
       if (!r.url) {
@@ -798,7 +799,7 @@ async function cmdDownloadTopic(modArg, topArg) {
         const response = await page.goto(r.url, {
           waitUntil: 'domcontentloaded',
           referer,
-          timeout: 30000,
+          timeout: resourceTimeout,
         });
         await page.waitForTimeout(2500);
         const ct = (response?.headers()['content-type'] || '').toLowerCase();
@@ -818,7 +819,7 @@ async function cmdDownloadTopic(modArg, topArg) {
           // PDF binario: pedir con request usando cookies del context
           const resp = await context.request.get(r.url, {
             headers: { Referer: referer },
-            timeout: 30000,
+            timeout: resourceTimeout,
           });
           content = await resp.body();
           ext = 'pdf';
