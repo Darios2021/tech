@@ -1593,18 +1593,38 @@ async function submitExam(page, target, code) {
       submitLocator.click({ timeout: 4000 }),
     ]);
   } catch (e) {
-    console.log(`   ⚠️ Click falló: ${e.message}. Intento submit programático.`);
-    await target.evaluate(() => { const f = document.forms['PreguntaTest'] || document.querySelector('form'); if (f) f.submit(); });
+    const msg = e.message.split('\n')[0];
+    // El click puede "fallar" porque la navegación de la entrega tardó más que el
+    // timeout, PERO la navegación ya se disparó. Si la URL cambió, la entrega salió:
+    // NO reintentar (el fallback chocaría contra un contexto en plena navegación).
+    if (page.url() !== urlBefore) {
+      console.log(`   ✓ El click disparó la navegación (${msg}). Entrega en curso, no reintento.`);
+    } else {
+      console.log(`   ⚠️ Click falló: ${msg}. Intento submit programático.`);
+      try {
+        await target.evaluate(() => { const f = document.forms['PreguntaTest'] || document.querySelector('form'); if (f) f.submit(); });
+      } catch (e2) {
+        const msg2 = e2.message.split('\n')[0];
+        // "Execution context was destroyed" / "frame detached" durante el evaluate
+        // significa que la página navegó: la entrega SE EJECUTÓ. No es un fallo.
+        if (/context was destroyed|because of a navigation|frame.*detached|not attached/i.test(msg2)) {
+          console.log(`   ✓ El submit programático navegó (${msg2}). Entrega en curso.`);
+        } else {
+          console.log(`   ⚠️ Submit programático falló: ${msg2}`);
+        }
+      }
+    }
   }
   await page.waitForTimeout(2500);
   await clickFirstVisible(page, [
     page.getByRole('button', { name: /Sí|Confirmar|Aceptar|Entregar/i }),
     page.locator('input[type="submit"][value*="Sí" i]'),
-  ], 2500);
-  await page.waitForTimeout(3500);
+  ], 2500).catch(() => false);
+  await page.waitForTimeout(3500).catch(() => null);
   ensureDumpDir();
   const post = path.join(DUMP_DIR, `fill-${code}-submitted.png`);
-  await page.screenshot({ path: post, fullPage: true });
+  // El screenshot nunca debe tumbar la confirmación de entrega.
+  await page.screenshot({ path: post, fullPage: true }).catch(() => null);
   const urlAfter = page.url();
   const navigated = urlAfter !== urlBefore;
   console.log(`📤 URL después: ${urlAfter} · navegó: ${navigated ? 'SÍ' : 'NO'}`);
