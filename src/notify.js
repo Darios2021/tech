@@ -44,6 +44,18 @@ function truncate(s, max = 60) {
  */
 function formatRescueMessage({ code, title, reason, remainingSec, answers }) {
   const head = `⚠️ ${code}${title ? ` — "${title}"` : ''}`;
+
+  // Session conflict: the campus is single-session, so if Mike is logged in when
+  // the bot runs, the bot gets kicked/denied AFTER login. No exam was opened (no
+  // attempt burned, no answers). Tell him to log out; the bot retries on its own.
+  if (reason === 'session-conflict') {
+    return [
+      `🔒 ${code}${title ? ` — "${title}"` : ''}`,
+      'Conflicto de sesión: el campus parece estar abierto en otra sesión y el bot no pudo entrar.',
+      '👉 Cerrá tu sesión del campus. El bot reintenta solo en el próximo tick (~30 min). No se gastó ningún intento.',
+    ].join('\n');
+  }
+
   const why = `Entrega FALLÓ: ${reason}`;
   const time = Number.isFinite(remainingSec)
     ? `⏱️ Quedan ~${Math.floor(remainingSec / 60)} min — entrá y completá a mano:`

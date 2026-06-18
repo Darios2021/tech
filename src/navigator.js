@@ -1694,6 +1694,20 @@ async function cmdDoExam(modArg, topArg, modeArg) {
     // 1) Abrir examen (arranca timer) + extraer preguntas — browser queda ABIERTO.
     console.log(`🎯 Abriendo examen ${code} (sesión única)`);
     await openExamLive(page, examUrl);
+
+    // Single-session campus: if opening the exam bounced us to login or shows an
+    // access-denied page, Mike is logged in elsewhere and the campus kicked the
+    // bot AFTER login. The exam never opened, so NO attempt was burned — abort and
+    // signal the conflict so the scheduler sends the "log out" Telegram + retries.
+    const postOpenUrl = page.url();
+    const postOpenBody = await page.content().catch(() => '');
+    if (isLoginPage(postOpenUrl) || /Permiso de acceso denegado/i.test(postOpenBody)) {
+      ensureDumpDir();
+      await page.screenshot({ path: path.join(DUMP_DIR, `do-${code}-session-conflict.png`), fullPage: true }).catch(() => null);
+      console.log(`🔒 Conflicto de sesión al abrir ${code} (url: ${postOpenUrl}). El examen NO abrió. Abortando sin gastar intento.`);
+      return finish({ code, aborted: 'session-conflict', remaining: null });
+    }
+
     const { target } = await pickExamFrame(page);
     const remaining0 = await readExamRemainingSeconds(page);
     // Adaptive cushion: reserve up to 10 min (35% of the timer) so a failed delivery

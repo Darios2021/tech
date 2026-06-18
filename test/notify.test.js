@@ -60,4 +60,26 @@ describe('formatRescueMessage', () => {
     const msg = formatRescueMessage({ code: 'M17T3', reason: 'incomplete', remainingSec: 600, answers: legacy });
     assert.match(msg, /Q1.*opci[oó]n\s*3/i);
   });
+
+  // --- session-conflict: distinct message (the campus is single-session) ---
+  describe('session-conflict reason', () => {
+    test('renders a dedicated "log out of the campus" message, not the generic one', () => {
+      const msg = formatRescueMessage({ code: 'M18T2', title: 'Concepto de SO', reason: 'session-conflict', remainingSec: null, answers: [] });
+      assert.match(msg, /M18T2/);
+      assert.match(msg, /conflicto de sesi[oó]n/i);
+      assert.match(msg, /cerr/i); // "cerrá tu sesión del campus"
+      assert.match(msg, /reintenta/i); // tells Mike the bot will retry on its own
+    });
+
+    test('does NOT ask Mike to complete the exam by hand (no attempt was opened)', () => {
+      const msg = formatRescueMessage({ code: 'M18T2', reason: 'session-conflict', remainingSec: null, answers: [] });
+      assert.doesNotMatch(msg, /a mano/i);
+      assert.doesNotMatch(msg, /Entrega FALLÓ/i);
+    });
+
+    test('ignores any answers passed (none are meaningful on a session conflict)', () => {
+      const msg = formatRescueMessage({ code: 'M18T2', reason: 'session-conflict', remainingSec: 300, answers: [{ index: 1, selected: 2, text: 'x' }] });
+      assert.doesNotMatch(msg, /opci[oó]n\s*2/i);
+    });
+  });
 });
