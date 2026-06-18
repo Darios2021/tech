@@ -70,19 +70,23 @@ function resolveUnlockedExam() {
     encoding: 'utf8',
     timeout: 6 * 60 * 1000, // generous: login + full temario scan on a slow campus
   });
-  if (scan.error) {
-    log(`⚠️ scan de pending falló: ${scan.error.message}`);
+  // spawnSync sets `error` only for OS-level failures (ENOENT/timeout); a campus/login
+  // failure surfaces as a non-zero exit. Check both, or we'd silently fall back to a
+  // stale pending dump and target a locked exam.
+  if (scan.error || scan.status !== 0) {
+    log(`⚠️ scan de pending falló: ${scan.error ? scan.error.message : `exit ${scan.status}`}`);
     return null;
   }
   const dumps = path.join(REPO_ROOT, 'dumps');
   let latest;
   try {
+    // Sort by the epoch in the filename (deterministic; an mtime touch on an old
+    // dump must not make it look newest).
     const files = fs.readdirSync(dumps)
       .filter(f => f.startsWith('pending-') && f.endsWith('.json'))
-      .map(f => ({ f, mt: fs.statSync(path.join(dumps, f)).mtimeMs }))
-      .sort((a, b) => b.mt - a.mt);
+      .sort((a, b) => b.localeCompare(a));
     if (!files.length) return null;
-    latest = JSON.parse(fs.readFileSync(path.join(dumps, files[0].f), 'utf8'));
+    latest = JSON.parse(fs.readFileSync(path.join(dumps, files[0]), 'utf8'));
   } catch (e) {
     log(`⚠️ no pude leer el pending: ${e.message}`);
     return null;
@@ -198,10 +202,11 @@ async function notifyRescue(code, reason, remainingSec) {
   }
   log(`examen desbloqueado: ${examCode} (nota objetivo ${grade})`);
 
-  // Real run.
+  // Real run. Stamp the attempt time BEFORE the (up-to-55-min) run so a run that
+  // crosses midnight is still attributed to the day it started on.
+  const at = new Date().toISOString();
   const run = runExamHeadless(examCode, grade);
   const result = loadDoResult(examCode);
-  const at = new Date().toISOString();
 
   if (result && result.submitted === true) {
     state = recordResult(state, { examCode, grade, result: 'ok', at });

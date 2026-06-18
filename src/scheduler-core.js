@@ -128,11 +128,13 @@ function pickGrade(rng) {
  * How many exams to do on a given day.
  * - Day off / Sunday → 0
  * - Saturday → 1 (light day)
- * - Weekday → integer in [3,5] averaging ~4.0, never > 5
- *   Strategy: 3 → 25%, 4 → 50%, 5 → 25%.
- *   Expected = 3*0.25 + 4*0.50 + 5*0.25 = 4.00 ✓
- *   Chosen so the 238 pending topics fit between 2026-06-10 and 2026-09-08
- *   (60 weekdays × 4.0 + 13 Saturdays ≈ 253 capacity vs 238 needed → cushion).
+ * - Weekday → 4 or 5, averaging ~4.45 (never 3, never > 5)
+ *   Strategy: 4 → 55%, 5 → 45%.
+ *   Expected = 4*0.55 + 5*0.45 = 4.45 ✓
+ *   Raised from 4.0 so the 237 remaining topics fit when starting late
+ *   (2026-06-18 → 2026-09-08). The mean alone wasn't enough: this seed's realized
+ *   path fell ~8 short of the deadline, so the floor was lifted to 4 (drop the 3s),
+ *   landing the last topic on 2026-09-04 with cushion.
  * @param {string} dateStr
  * @param {() => number} rng
  * @returns {number}
@@ -143,9 +145,8 @@ function dailyQuota(dateStr, rng) {
 
   // Weekday
   const v = rng();
-  if (v < 0.25) return 3;
-  if (v < 0.75) return 4; // 0.50 probability
-  return 5;
+  if (v < 0.55) return 4; // 0.55 probability
+  return 5;               // 0.45 probability
 }
 
 // ---------------------------------------------------------------------------
@@ -253,9 +254,13 @@ function decideTick({ plan, state, now, minGapMinutes = 90 }) {
     h => h.at && toLocalDateStr(new Date(h.at)) === todayStr
   );
   // A slot is consumed only by a SUCCESSFUL submission; failures retry (after backoff).
-  const doneToday = todayAttempts.filter(
-    h => h.result === 'ok' || h.result === 'submitted'
-  ).length;
+  // Count DISTINCT exams passed today — a duplicate 'ok' for the same exam (e.g. a
+  // late campus update + retry) must not burn two slots.
+  const doneToday = new Set(
+    todayAttempts
+      .filter(h => h.result === 'ok' || h.result === 'submitted')
+      .map(h => h.examCode)
+  ).size;
 
   if (doneToday >= quotaToday) {
     return { run: false, reason: 'quota-met-today' };

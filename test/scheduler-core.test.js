@@ -176,7 +176,7 @@ describe('dailyQuota', () => {
     assert.strictEqual(dailyQuota('2026-06-06', rng), 1);
   });
 
-  test('weekday returns between 3 and 5', () => {
+  test('weekday returns 4 or 5', () => {
     const rng = mulberry32(20260528);
     for (let day = 1; day <= 30; day++) {
       // Use known weekdays in June 2026
@@ -187,17 +187,17 @@ describe('dailyQuota', () => {
       if (dow === 0 || dow === 6) continue;
       if (isDayOff(dateStr)) continue; // skip fixed days off (e.g. June 9)
       const q = dailyQuota(dateStr, rng);
-      assert.ok(q >= 3 && q <= 5, `weekday quota out of range [3,5]: ${q} on ${dateStr}`);
+      assert.ok(q >= 4 && q <= 5, `weekday quota out of range [4,5]: ${q} on ${dateStr}`);
     }
   });
 
-  test('weekday expected value is ~4.0 (covers 238 topics with cushion)', () => {
+  test('weekday expected value is ~4.45 (covers 237 topics from a late 2026-06-18 start)', () => {
     const rng = mulberry32(20260528);
     let sum = 0;
     const N = 5000;
     for (let i = 0; i < N; i++) sum += dailyQuota('2026-06-10', rng); // a weekday
     const avg = sum / N;
-    assert.ok(Math.abs(avg - 4.0) < 0.2, `weekday avg ${avg.toFixed(3)} not within 0.2 of 4.0`);
+    assert.ok(Math.abs(avg - 4.45) < 0.2, `weekday avg ${avg.toFixed(3)} not within 0.2 of 4.45`);
   });
 });
 

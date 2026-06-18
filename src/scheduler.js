@@ -54,27 +54,28 @@ function saveState(state) {
  * @param {number} n
  */
 function cmdNext(plan, state, n) {
-  const done = new Set([...state.submitted, ...state.skipped]);
+  // Capacity model: the plan no longer names specific exams (resolved live by the
+  // driver). Show upcoming SLOTS by day — date + slot grade — from today onward.
+  const todayStr = toLocalDateStr(new Date());
   const results = [];
 
   for (const day of plan.days) {
-    for (const item of day.items) {
-      if (!done.has(item.examCode)) {
-        results.push({ date: day.date, examCode: item.examCode, grade: item.grade });
-      }
+    if (day.date < todayStr) continue;
+    for (let i = 0; i < day.items.length; i++) {
+      results.push({ date: day.date, slot: i + 1, grade: day.items[i].grade });
       if (results.length >= n) break;
     }
     if (results.length >= n) break;
   }
 
   if (results.length === 0) {
-    console.log('✅ No hay temas pendientes en el plan.');
+    console.log('✅ No hay slots próximos en el plan.');
     return;
   }
 
-  console.log(`📋 Próximos ${results.length} tema(s) pendiente(s):`);
+  console.log(`📋 Próximos ${results.length} slot(s):`);
   for (const r of results) {
-    console.log(`   ${r.date}  ${r.examCode}  nota→${r.grade}`);
+    console.log(`   ${r.date}  slot ${r.slot}  nota→${r.grade}`);
   }
 }
 
@@ -103,31 +104,32 @@ function cmdSkip(state, examCode) {
  * @param {object} state
  */
 function cmdStatus(plan, state) {
-  const totalPlanned = plan.days.reduce((s, d) => s + d.items.length, 0);
-  const done = new Set([...state.submitted, ...state.skipped]);
-  const remaining = totalPlanned - done.size;
+  // Capacity model: progress is measured by SUCCESSFUL submissions (history /
+  // submitted), not by matching plan forecast codes against live exam codes.
+  const totalCapacity = plan.days.reduce((s, d) => s + d.items.length, 0);
+  const submittedCount = (state.submitted || []).length;
 
-  console.log(`📊 Estado del plan:`);
-  console.log(`   Total planificado: ${totalPlanned}`);
-  console.log(`   Entregados:        ${state.submitted.length}`);
-  console.log(`   Saltados:          ${state.skipped.length}`);
-  console.log(`   Restantes:         ${remaining}`);
+  console.log(`📊 Estado del plan (modelo de capacidad):`);
+  console.log(`   Capacidad total: ${totalCapacity}`);
+  console.log(`   Entregados:      ${submittedCount}`);
+  console.log(`   Restantes:       ${Math.max(0, totalCapacity - submittedCount)}`);
 
   const todayStr = toLocalDateStr(new Date());
   const todayEntry = plan.days.find(d => d.date === todayStr);
   if (!todayEntry) {
     console.log(`\n📅 Hoy (${todayStr}): sin plan.`);
-  } else {
-    console.log(`\n📅 Hoy (${todayStr}):`);
-    for (const item of todayEntry.items) {
-      const status = state.submitted.includes(item.examCode)
-        ? '✅'
-        : state.skipped.includes(item.examCode)
-        ? '⏭'
-        : '⏳';
-      console.log(`   ${status}  ${item.examCode}  nota→${item.grade}`);
-    }
+    return;
   }
+  const quota = todayEntry.items.length;
+  const doneToday = new Set(
+    (state.history || [])
+      .filter(h => h.at && toLocalDateStr(new Date(h.at)) === todayStr && (h.result === 'ok' || h.result === 'submitted'))
+      .map(h => h.examCode)
+  ).size;
+  console.log(`\n📅 Hoy (${todayStr}): ${doneToday}/${quota} entregado(s).`);
+  todayEntry.items.forEach((item, i) => {
+    console.log(`   ${i < doneToday ? '✅' : '⏳'}  slot ${i + 1}  nota→${item.grade}`);
+  });
 }
 
 /**
