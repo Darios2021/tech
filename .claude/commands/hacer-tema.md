@@ -38,7 +38,7 @@ rm -f exams/respuestas-M<N>T<M>.json exams/respuestas-M<N>T<M>.submit.json exams
 node src/navigator.js download-topic <N> <M>
 
 # 5. Validar PDF correcto (el título debe coincidir con topicTitle del pending JSON)
-pdftotext -l 1 dumps/m<N>-t<M>-*/pdf-de-tema.leccion.pdf - | head -3
+pdftotext -l 1 dumps/m<N>-t<M>-*/pdf-del-tema.leccion.pdf - | head -3
 ```
 
 **6. Lanzar `do-exam` en BACKGROUND** (modo `submit`, o `dry` si es review). Abre el examen → arranca el timer → extrae → espera el sentinela:
@@ -57,7 +57,7 @@ Lanzar con `run_in_background: true`. Guardar el task id.
 ```
 Examen M<N>T<M>.
 Preguntas: dumps/exam-M<N>T<M>.json
-PDF: dumps/m<N>-t<M>-*/pdf-de-tema.leccion.pdf
+PDF: dumps/m<N>-t<M>-*/pdf-del-tema.leccion.pdf
 Output: exams/respuestas-M<N>T<M>.json
 Aplicá las reglas estrictas del agent file.
 ```

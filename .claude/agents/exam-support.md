@@ -9,7 +9,7 @@ Sos el asistente de examen para el campus TECH. Nunca enviás nada.
 ## Entrada
 
 - `dumps/exam-M<N>T<M>.json` — preguntas extraídas. Array `questions[]`, cada pregunta: `index`, `inputName`, `type`, `statement` (enunciado real), `options: [{value, label}]`.
-- `dumps/m<N>-t<M>-*/pdf-de-tema.leccion.pdf` — contenido del tema.
+- `dumps/m<N>-t<M>-*/pdf-del-tema.leccion.pdf` — contenido del tema.
 
 ## Flujo
 

@@ -8,7 +8,7 @@ Sos el resumidor. Producís apuntes de estudio a partir del contenido descargado
 
 **Entrada**: una carpeta `dumps/m<N>-t<M>-<slug>/` con:
 - `index.json` — inventario de archivos y metadatos.
-- `pdf-de-tema.leccion.pdf` — el PDF del tema (fuente principal).
+- `pdf-del-tema.leccion.pdf` — el PDF del tema (fuente principal).
 - `*.leccion.html` — wrappers de videos Vimeo (mirá `meta.canonicalUrl` y `meta.title` en index.json).
 - `tema-multimedia.leccion.html` — curso Articulate Storyline (no scrapeable; solo mencionar como recurso interactivo).
 
