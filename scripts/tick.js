@@ -59,6 +59,41 @@ function loadDoResult(code) {
   }
 }
 
+// Capacity model: decideTick says HOW MANY + WHAT grade, never which exam. The
+// campus unlocks one exam at a time and re-injected failures reorder the chain,
+// so we resolve the actual exam LIVE from a fresh pending scan. Returns the
+// examCode of the currently-unlocked exam, or null (campus down / nothing left).
+function resolveUnlockedExam() {
+  const scan = spawnSync('node src/navigator.js explore-pending no', {
+    cwd: REPO_ROOT,
+    shell: true,
+    encoding: 'utf8',
+    timeout: 6 * 60 * 1000, // generous: login + full temario scan on a slow campus
+  });
+  if (scan.error) {
+    log(`⚠️ scan de pending falló: ${scan.error.message}`);
+    return null;
+  }
+  const dumps = path.join(REPO_ROOT, 'dumps');
+  let latest;
+  try {
+    const files = fs.readdirSync(dumps)
+      .filter(f => f.startsWith('pending-') && f.endsWith('.json'))
+      .map(f => ({ f, mt: fs.statSync(path.join(dumps, f)).mtimeMs }))
+      .sort((a, b) => b.mt - a.mt);
+    if (!files.length) return null;
+    latest = JSON.parse(fs.readFileSync(path.join(dumps, files[0].f), 'utf8'));
+  } catch (e) {
+    log(`⚠️ no pude leer el pending: ${e.message}`);
+    return null;
+  }
+  const unlocked = (latest.pending || []).find(x => x.examUrl);
+  if (!unlocked) return null;
+  if (unlocked.examCode) return unlocked.examCode;
+  if (unlocked.module != null && unlocked.topic != null) return `M${unlocked.module}T${unlocked.topic}`;
+  return null;
+}
+
 // Answers for the rescue message: prefer the grade-adjusted sentinel, fall back
 // to the raw (grade-10) answers, so Mike always gets something to type.
 function loadRescueAnswers(code) {
@@ -139,8 +174,8 @@ async function notifyRescue(code, reason, remainingSec) {
     return;
   }
 
-  const { examCode, grade } = decision;
-  log(`listo para correr ${examCode} (nota objetivo ${grade})`);
+  const { grade } = decision;
+  log(`listo para correr (nota objetivo ${grade}); el examen se resuelve del pending desbloqueado`);
 
   // Pre-exam health-check: no live bot → no exam (we'd lose the rescue net).
   const hc = telegramHealthcheck();
@@ -151,9 +186,17 @@ async function notifyRescue(code, reason, remainingSec) {
   log(`bot Telegram OK (heartbeat ${hc.ageSec}s)`);
 
   if (DRY) {
-    log(`DRY: invocaría /hacer-tema para ${examCode} nota ${grade}. No abro examen.`);
+    log(`DRY: resolvería el examen desbloqueado y correría /hacer-tema con nota ${grade}. No escaneo ni abro examen.`);
     return;
   }
+
+  // Resolve the live unlocked exam (one scan, only now that we've decided to run).
+  const examCode = resolveUnlockedExam();
+  if (!examCode) {
+    log('🛑 No hay examen desbloqueado (campus caído o todo al día). Reintento en el próximo tick.');
+    return;
+  }
+  log(`examen desbloqueado: ${examCode} (nota objetivo ${grade})`);
 
   // Real run.
   const run = runExamHeadless(examCode, grade);

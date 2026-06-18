@@ -208,7 +208,15 @@ function buildPlan({ pending, seed = 20260528, from, to = '2026-09-08' }) {
 // ---------------------------------------------------------------------------
 
 /**
- * Core "should I run a topic right now?" decision.
+ * Core "should I run an exam right now?" decision — CAPACITY MODEL.
+ *
+ * The campus unlocks exactly ONE exam at a time (a linear chain), and re-injected
+ * failures reorder that chain, so a calendar that names SPECIFIC exams per day is
+ * unreliable. Instead the plan sets only HOW MANY exams to do today and at WHAT
+ * grade; the actual exam is whatever is currently unlocked, resolved live by the
+ * driver from the real pending. This decision therefore counts today's SUCCESSFUL
+ * submissions against today's quota and returns the next slot's grade — never an
+ * examCode (the items[].examCode in the plan are a forecast only).
  *
  * Order of gates: outside-window → backoff → no-plan-today → quota-met-today
  * → too-soon (spacing) → ready. The cheapest/most-common reasons come first.
@@ -218,7 +226,7 @@ function buildPlan({ pending, seed = 20260528, from, to = '2026-09-08' }) {
  * @param {{ submitted: string[], skipped: string[], history: any[], backoffUntil?: string|null }} opts.state
  * @param {Date} opts.now
  * @param {number} [opts.minGapMinutes=90] - Minimum gap between two exams the same day (verisimilitude)
- * @returns {{ run: boolean, reason: string, examCode?: string, grade?: number, nextEligibleAt?: string }}
+ * @returns {{ run: boolean, reason: string, grade?: number, nextEligibleAt?: string }}
  */
 function decideTick({ plan, state, now, minGapMinutes = 90 }) {
   if (!isWithinWindow(now)) {
@@ -237,20 +245,24 @@ function decideTick({ plan, state, now, minGapMinutes = 90 }) {
     return { run: false, reason: 'no-plan-today' };
   }
 
-  const done = new Set([...state.submitted, ...state.skipped]);
+  const quotaToday = todayEntry.items.length;
 
-  // First item not yet done
-  const next = todayEntry.items.find(item => !done.has(item.examCode));
-
-  if (!next) {
-    return { run: false, reason: 'quota-met-today' };
-  }
-
-  // Spacing: if a topic was already attempted TODAY less than minGapMinutes ago, wait.
-  // Only today's attempts count — yesterday's late attempt must not gate this morning.
+  // All of today's attempts (used for both quota counting and spacing). Only
+  // today's entries count — yesterday's late attempt must not gate this morning.
   const todayAttempts = (state.history || []).filter(
     h => h.at && toLocalDateStr(new Date(h.at)) === todayStr
   );
+  // A slot is consumed only by a SUCCESSFUL submission; failures retry (after backoff).
+  const doneToday = todayAttempts.filter(
+    h => h.result === 'ok' || h.result === 'submitted'
+  ).length;
+
+  if (doneToday >= quotaToday) {
+    return { run: false, reason: 'quota-met-today' };
+  }
+
+  // Spacing: if an exam was attempted TODAY (success OR failure) less than
+  // minGapMinutes ago, wait — keeps the cadence human.
   if (todayAttempts.length > 0) {
     const lastAt = Math.max(...todayAttempts.map(h => new Date(h.at).getTime()));
     const gapMs = minGapMinutes * 60000;
@@ -259,7 +271,8 @@ function decideTick({ plan, state, now, minGapMinutes = 90 }) {
     }
   }
 
-  return { run: true, reason: 'ready', examCode: next.examCode, grade: next.grade };
+  // Grade comes from the slot; the examCode is decided by the driver (live unlocked).
+  return { run: true, reason: 'ready', grade: todayEntry.items[doneToday].grade };
 }
 
 /**

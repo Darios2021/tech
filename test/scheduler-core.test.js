@@ -334,8 +334,11 @@ describe('buildPlan', () => {
 // ---------------------------------------------------------------------------
 // decideTick
 // ---------------------------------------------------------------------------
-describe('decideTick', () => {
-  // Build a mini plan with known dates and grades for testing
+describe('decideTick (capacity model: plan sets quota+grades, driver resolves live exam)', () => {
+  // The plan still lists examCodes per day, but they are only a FORECAST. The
+  // decision counts how many exams were SUBMITTED today vs today's quota, and
+  // returns the grade for the next slot. The actual exam is resolved live by the
+  // driver from the real pending (the campus unlocks one at a time).
   const fakePlan = {
     seed: 1,
     from: '2026-06-10',
@@ -359,103 +362,107 @@ describe('decideTick', () => {
 
   function makeDate(dateStr, hour) {
     const [y, m, d] = dateStr.split('-').map(Number);
-    const dt = new Date(y, m - 1, d, hour, 0, 0, 0);
-    return dt;
+    return new Date(y, m - 1, d, hour, 0, 0, 0);
+  }
+  // ISO timestamp `minutesAgo` before `now` (local-safe, same day as now)
+  function ago(now, minutesAgo) {
+    return new Date(now.getTime() - minutesAgo * 60000).toISOString();
+  }
+  function ok(now, minutesAgo, examCode = 'M17T1', grade = 9) {
+    return { examCode, grade, result: 'ok', at: ago(now, minutesAgo) };
   }
 
   test('outside window returns run:false with reason outside-window', () => {
-    const now = makeDate('2026-06-10', 14); // 14:00 — before window
+    const now = makeDate('2026-06-10', 14);
     const result = decideTick({ plan: fakePlan, state: emptyState, now });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'outside-window');
   });
 
   test('inside window with no plan for today returns no-plan-today', () => {
-    const now = makeDate('2026-06-12', 16); // 2026-06-12 has no plan
+    const now = makeDate('2026-06-12', 16);
     const result = decideTick({ plan: fakePlan, state: emptyState, now });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'no-plan-today');
   });
 
-  test('inside window with unfinished item returns run:true with correct examCode+grade', () => {
-    const now = makeDate('2026-06-10', 17); // inside window
+  test('nothing done today → run with first slot grade and NO examCode (driver resolves live)', () => {
+    const now = makeDate('2026-06-10', 17);
     const result = decideTick({ plan: fakePlan, state: emptyState, now });
     assert.strictEqual(result.run, true);
     assert.strictEqual(result.reason, 'ready');
-    assert.strictEqual(result.examCode, 'M1T1');
+    assert.strictEqual(result.grade, 9);
+    assert.strictEqual(result.examCode, undefined);
+  });
+
+  test('after one success today → grade of the second slot', () => {
+    const now = makeDate('2026-06-10', 19);
+    const state = { submitted: ['M17T1'], skipped: [], history: [ok(now, 120)] };
+    const result = decideTick({ plan: fakePlan, state, now });
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.grade, 8);
+    assert.strictEqual(result.examCode, undefined);
+  });
+
+  test('quota-met-today when today successes reach today quota', () => {
+    const now = makeDate('2026-06-10', 21);
+    const state = {
+      submitted: ['M17T1', 'M17T2'],
+      skipped: [],
+      history: [ok(now, 240, 'M17T1'), ok(now, 120, 'M17T2', 8)],
+    };
+    const result = decideTick({ plan: fakePlan, state, now });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'quota-met-today');
+  });
+
+  test('a FAILED attempt today does not consume a slot (still run)', () => {
+    const now = makeDate('2026-06-10', 21);
+    const state = {
+      submitted: [],
+      skipped: [],
+      history: [{ examCode: 'M17T1', grade: 9, result: 'aborted', at: ago(now, 120) }],
+    };
+    const result = decideTick({ plan: fakePlan, state, now });
+    assert.strictEqual(result.run, true);
     assert.strictEqual(result.grade, 9);
   });
 
-  test('picks second item when first is submitted', () => {
-    const now = makeDate('2026-06-10', 17);
-    const state = { submitted: ['M1T1'], skipped: [], history: [] };
-    const result = decideTick({ plan: fakePlan, state, now });
-    assert.strictEqual(result.run, true);
-    assert.strictEqual(result.examCode, 'M1T2');
-    assert.strictEqual(result.grade, 8);
-  });
-
-  test('quota-met-today when all items submitted', () => {
-    const now = makeDate('2026-06-10', 17);
-    const state = { submitted: ['M1T1', 'M1T2'], skipped: [], history: [] };
-    const result = decideTick({ plan: fakePlan, state, now });
-    assert.strictEqual(result.run, false);
-    assert.strictEqual(result.reason, 'quota-met-today');
-  });
-
-  test('quota-met-today when all items skipped', () => {
-    const now = makeDate('2026-06-10', 17);
-    const state = { submitted: [], skipped: ['M1T1', 'M1T2'], history: [] };
-    const result = decideTick({ plan: fakePlan, state, now });
-    assert.strictEqual(result.run, false);
-    assert.strictEqual(result.reason, 'quota-met-today');
-  });
-
-  test('quota-met-today when mix of submitted and skipped covers all items', () => {
-    const now = makeDate('2026-06-10', 17);
-    const state = { submitted: ['M1T1'], skipped: ['M1T2'], history: [] };
-    const result = decideTick({ plan: fakePlan, state, now });
-    assert.strictEqual(result.run, false);
-    assert.strictEqual(result.reason, 'quota-met-today');
-  });
-
   // --- Spacing: don't fire two exams back-to-back (verisimilitude) ---
-  test('too-soon when last today attempt is within minGapMinutes', () => {
+  test('too-soon when last attempt today (any result) is within minGapMinutes', () => {
     const now = makeDate('2026-06-10', 17);
-    // last attempt 30 min ago, default gap 90 → too soon
-    const at = new Date(now.getTime() - 30 * 60000).toISOString();
-    const state = { submitted: ['M1T1'], skipped: [], history: [{ examCode: 'M1T1', grade: 9, result: 'ok', at }] };
+    const state = { submitted: ['M17T1'], skipped: [], history: [ok(now, 30)] };
     const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'too-soon');
   });
 
-  test('runs again once the gap has elapsed', () => {
+  test('runs again once the gap has elapsed (second slot grade)', () => {
     const now = makeDate('2026-06-10', 19);
-    const at = new Date(now.getTime() - 100 * 60000).toISOString(); // 100 min ago > 90
-    const state = { submitted: ['M1T1'], skipped: [], history: [{ examCode: 'M1T1', grade: 9, result: 'ok', at }] };
+    const state = { submitted: ['M17T1'], skipped: [], history: [ok(now, 100)] };
     const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
     assert.strictEqual(result.run, true);
-    assert.strictEqual(result.examCode, 'M1T2');
+    assert.strictEqual(result.grade, 8);
   });
 
   test('first exam of the day has no gap to wait for', () => {
     const now = makeDate('2026-06-10', 15);
-    const state = { submitted: [], skipped: [], history: [] };
-    const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
+    const result = decideTick({ plan: fakePlan, state: emptyState, now, minGapMinutes: 90 });
     assert.strictEqual(result.run, true);
-    assert.strictEqual(result.examCode, 'M1T1');
+    assert.strictEqual(result.grade, 9);
   });
 
-  test("yesterday's attempt does not block today's spacing", () => {
-    const now = makeDate('2026-06-11', 16); // 2026-06-11 has M1T3
-    const at = new Date(now.getTime() - 10 * 60000).toISOString(); // 10 min ago but...
-    // ...the attempt is recorded as yesterday's date, so it shouldn't gate today
+  test("yesterday's success neither fills today's quota nor blocks today's spacing", () => {
+    const now = makeDate('2026-06-11', 16); // day has 1 slot, grade 10
     const yAt = '2026-06-10T22:00:00';
-    const state = { submitted: ['M1T1', 'M1T2'], skipped: [], history: [{ examCode: 'M1T2', grade: 8, result: 'ok', at: yAt }] };
+    const state = {
+      submitted: ['M16T9'],
+      skipped: [],
+      history: [{ examCode: 'M16T9', grade: 8, result: 'ok', at: yAt }],
+    };
     const result = decideTick({ plan: fakePlan, state, now, minGapMinutes: 90 });
     assert.strictEqual(result.run, true);
-    assert.strictEqual(result.examCode, 'M1T3');
+    assert.strictEqual(result.grade, 10);
   });
 
   // --- Backoff: after a failure, hold off until backoffUntil ---
@@ -470,11 +477,11 @@ describe('decideTick', () => {
 
   test('backoff clears once now passes backoffUntil', () => {
     const now = makeDate('2026-06-10', 17);
-    const backoffUntil = new Date(now.getTime() - 1 * 60000).toISOString(); // 1 min ago
+    const backoffUntil = new Date(now.getTime() - 1 * 60000).toISOString();
     const state = { submitted: [], skipped: [], history: [], backoffUntil };
     const result = decideTick({ plan: fakePlan, state, now });
     assert.strictEqual(result.run, true);
-    assert.strictEqual(result.examCode, 'M1T1');
+    assert.strictEqual(result.grade, 9);
   });
 });
 
