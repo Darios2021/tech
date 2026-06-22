@@ -136,7 +136,11 @@ function runExamHeadless(code, grade) {
   // mod/top/grade are validated integers — safe to interpolate. Pass the whole
   // command as a single string (not an args array) so shell:true doesn't trip
   // DEP0190, and so cmd.exe — not Git Bash — runs it (no /slash path-mangling).
-  let cmd = `claude -p "/hacer-tema ${mod} ${top} ${grade}"`;
+  // HEADLESS variant: /hacer-tema-headless never yields the turn (foreground poll
+  // instead of background+notification). Plain /hacer-tema yields under `claude -p`
+  // one-shot and the session dies, killing the concurrent do-exam (the headless
+  // blocker found 18-jun). Do NOT switch this back to /hacer-tema.
+  let cmd = `claude -p "/hacer-tema-headless ${mod} ${top} ${grade}"`;
   // The candado: a dedicated allowlist + dontAsk mode auto-denies anything outside
   // the allowlist (no hang) and overrides the global bypassPermissions default. We
   // do NOT use --bare: it would skip the slash-command/agent discovery that

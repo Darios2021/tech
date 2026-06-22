@@ -4,6 +4,7 @@
     "allow": [
       "Bash(node src/navigator.js:*)",
       "Bash(node src/apply-grade.js:*)",
+      "Bash(node scripts/wait-for.js:*)",
       "Bash(pdftotext:*)",
       "Bash(cp exams/*)",
       "Bash(rm -rf dumps/*)",
