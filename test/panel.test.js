@@ -302,8 +302,87 @@ describe('panel HTTP server — real port integration', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Unit tests — dashboard settings form (Fix 3)
+// ---------------------------------------------------------------------------
+
+describe('DASHBOARD_HTML — settings form', () => {
+  test('dashboard contains settings section with startHour, endHour, and end-date inputs', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    const html = res.body;
+    assert.ok(html.includes('inp-start'), 'must have startHour input (id inp-start)');
+    assert.ok(html.includes('inp-end'),   'must have endHour input (id inp-end)');
+    assert.ok(html.includes('inp-to'),    'must have end-date input (id inp-to)');
+    assert.ok(html.includes('btn-save-settings'), 'must have Save settings button');
+    assert.ok(html.includes('post(\'settings\''), 'Save button must call post(settings)');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Unit tests — POST /action settings dispatch (spec RT-5/RT-6)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Unit tests — 400 on validation failures from saveSettings (Fix 6)
+// ---------------------------------------------------------------------------
+
+describe('handleRequest — POST /action settings — 400 on validation failure', () => {
+  test('returns 400 when saveSettings returns ok:false, reason:invalid-value', async () => {
+    const core = makeCore({
+      saveSettings: () => ({ ok: false, reason: 'invalid-value', detail: 'endHour must be > startHour', rebuilt: false }),
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { window: { startHour: 20, endHour: 15 } } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 400);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.ok, false);
+    assert.strictEqual(body.reason, 'invalid-value');
+  });
+
+  test('returns 400 when saveSettings returns ok:false, reason:unsupported-key', async () => {
+    const core = makeCore({
+      saveSettings: () => ({ ok: false, reason: 'unsupported-key', key: 'dailyQuota', rebuilt: false }),
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { dailyQuota: {} } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 400);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.reason, 'unsupported-key');
+  });
+
+  test('returns 400 when saveSettings returns ok:false, reason:empty-args', async () => {
+    const core = makeCore({
+      saveSettings: () => ({ ok: false, reason: 'empty-args', rebuilt: false }),
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: {} });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 400);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.reason, 'empty-args');
+  });
+
+  test('returns 200 when saveSettings returns ok:true', async () => {
+    const core = makeCore({
+      saveSettings: (args) => ({ ok: true, config: args, rebuilt: false }),
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { window: { startHour: 16, endHour: 22 } } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.ok, true);
+  });
+});
 
 describe('handleRequest — POST /action settings', () => {
   test('dispatches to saveSettings and returns 200 with ok:true on valid args', async () => {

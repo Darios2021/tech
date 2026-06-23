@@ -93,12 +93,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </div>
 
 <div class="section">
+  <h2>Settings</h2>
+  Window start (hour):
+  <input id="inp-start" type="number" min="0" max="23" value="15" style="width:4em">
+  &nbsp;
+  Window end (hour):
+  <input id="inp-end" type="number" min="0" max="23" value="23" style="width:4em">
+  &nbsp;&nbsp;
+  End date:
+  <input id="inp-to" type="text" placeholder="YYYY-MM-DD" value="2026-09-08" style="width:9em">
+  &nbsp;
+  <button id="btn-save-settings">Save</button>
+  <div id="settings-msg" style="font-size:0.85em;min-height:1.2em;margin-top:0.4em;"></div>
+</div>
+
+<div class="section">
   <h2>Last results</h2>
   <div id="log-tail">–</div>
 </div>
 
 <script>
 const errBar = document.getElementById('error-bar');
+
+// Escape HTML to prevent DOM XSS from state file values (examCode/result/grade/reason).
+function esc(v) {
+  return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
 
 async function post(action, args) {
   errBar.textContent = '';
@@ -140,12 +160,24 @@ async function refresh() {
     document.getElementById('decision').textContent =
       s.decision ? s.decision.reason || '' : '–';
 
+    // Pre-fill settings from current config (if available in status response)
+    if (s.config && s.config.window) {
+      const startEl = document.getElementById('inp-start');
+      const endEl   = document.getElementById('inp-end');
+      // Only pre-fill if the user has not focused the inputs (avoid clobbering mid-edit)
+      if (document.activeElement !== startEl)
+        startEl.value = s.config.window.startHour;
+      if (document.activeElement !== endEl)
+        endEl.value = s.config.window.endHour;
+    }
+    if (s.config && s.config.schedule) {
+      const toEl = document.getElementById('inp-to');
+      if (document.activeElement !== toEl)
+        toEl.value = s.config.schedule.to || '';
+    }
+
     const logEl = document.getElementById('log-tail');
     const entries = (s.lastResults || []).slice(-10).reverse();
-    // Escape HTML to prevent DOM XSS from state file values (examCode/result/grade).
-    function esc(v) {
-      return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-    }
     logEl.innerHTML = entries.length
       ? entries.map(e => {
           const cls = (e.result === 'ok' || e.result === 'submitted') ? 'log-ok' : 'log-err';
@@ -176,6 +208,30 @@ document.getElementById('btn-run').addEventListener('click', async () => {
 
 document.getElementById('btn-scan').addEventListener('click', async () => {
   await post('scan-pending', {});
+  await refresh();
+});
+
+document.getElementById('btn-save-settings').addEventListener('click', async () => {
+  const startHour = parseInt(document.getElementById('inp-start').value, 10);
+  const endHour   = parseInt(document.getElementById('inp-end').value, 10);
+  const to        = document.getElementById('inp-to').value.trim();
+  const msgEl     = document.getElementById('settings-msg');
+  msgEl.style.color = '#ef9a9a';
+  msgEl.textContent = '';
+  const data = await post('settings', {
+    window: { startHour, endHour },
+    schedule: { to },
+  });
+  if (data) {
+    if (data.ok) {
+      msgEl.style.color = '#a5d6a7';
+      msgEl.textContent = 'Saved' + (data.rebuilt ? ' (plan rebuilt)' : '');
+    } else {
+      msgEl.textContent = data.reason
+        ? 'Error: ' + esc(data.reason) + (data.detail ? ' — ' + esc(String(data.detail)) : '')
+        : 'Save failed';
+    }
+  }
   await refresh();
 });
 
@@ -230,13 +286,15 @@ async function handleRequest(req, res, core) {
   if (method === 'POST' && url === '/action') {
     // Collect body with a 64 KB size cap and an error handler so the Promise
     // always settles (no hang if the client disconnects before sending 'end').
+    // Buffer.byteLength counts bytes (not chars) — multi-byte UTF-8 chars would
+    // otherwise slip past a string .length check.
     const MAX_BODY = 64 * 1024; // 64 KB — more than enough for any action payload
     let raw = '';
     let bodyErr = null;
     await new Promise((resolve) => {
       req.on('data', chunk => {
         raw += chunk;
-        if (raw.length > MAX_BODY) {
+        if (Buffer.byteLength(raw, 'utf8') > MAX_BODY) {
           bodyErr = new Error('request body too large');
           req.destroy();
           resolve();
@@ -305,6 +363,16 @@ async function handleRequest(req, res, core) {
       }
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'internal', message: err.message }));
+      return;
+    }
+
+    // Validation failures from saveSettings (and any core action returning ok:false
+    // with a client-error reason) → 400 Bad Request, not 200.
+    // Lock contention is already handled above (409). Internal errors get 500.
+    const CLIENT_ERROR_REASONS = new Set(['invalid-value', 'unsupported-key', 'empty-args']);
+    if (result && result.ok === false && CLIENT_ERROR_REASONS.has(result.reason)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
       return;
     }
 
