@@ -1,0 +1,269 @@
+'use strict';
+
+/**
+ * control-core.js — Action authority for the control panel.
+ *
+ * This is the single writer of actions and the only lock owner.
+ * Panel (HTTP) and Telegram frontends call into this module; neither holds
+ * business logic. Long-running campus work is delegated to child processes
+ * (mirrors tick.js pattern) so the core never holds a browser open in-process.
+ *
+ * Exported actions:
+ *   getStatus()                    — pure read, no lock
+ *   toggleScheduler(on)            — flips paused in state file, no lock
+ *   runTema({ module, topic, grade }) — acquires lock, spawns campus process
+ *   scanPending()                  — acquires lock, spawns explore-pending
+ *   hacerPendientes()              — stub (Phase 2, blocked on campus recon)
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const { decideTick, toLocalDateStr } = require('./scheduler-core');
+const { acquireLock, releaseLock, isLocked, readLock } = require('./lock');
+
+const REPO_ROOT = path.join(__dirname, '..');
+
+// ---------------------------------------------------------------------------
+// Path resolution — env overrides allow unit tests to inject temp paths
+// without touching real files
+// ---------------------------------------------------------------------------
+
+const STATE_PATH = process.env.STATE_PATH_OVERRIDE
+  || path.join(REPO_ROOT, 'scheduler-state.json');
+
+const PLAN_PATH = process.env.PLAN_PATH_OVERRIDE
+  || path.join(REPO_ROOT, 'plan.json');
+
+// ---------------------------------------------------------------------------
+// Local I/O helpers (do NOT reuse scheduler.js to avoid its process.exit)
+// ---------------------------------------------------------------------------
+
+function loadState() {
+  if (!fs.existsSync(STATE_PATH)) {
+    return { submitted: [], skipped: [], history: [] };
+  }
+  try {
+    return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+  } catch {
+    return { submitted: [], skipped: [], history: [] };
+  }
+}
+
+function saveState(state) {
+  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
+}
+
+function loadPlan() {
+  if (!fs.existsSync(PLAN_PATH)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(PLAN_PATH, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// getStatus — pure read, never acquires the lock
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns a lightweight snapshot of the scheduler's current state.
+ * Safe to poll — no lock acquired, no side effects.
+ *
+ * @returns {{ paused: boolean, locked: boolean, lockedBy: object|null,
+ *             todayDone: number, todayQuota: number,
+ *             nextRun: object, lastHistory: any[] }}
+ */
+function getStatus() {
+  const state = loadState();
+  const plan  = loadPlan();
+  const now   = new Date();
+
+  const paused = Boolean(state.paused);
+
+  // Derive scheduling decision (pure, cheap)
+  let nextRun = null;
+  if (plan) {
+    try {
+      nextRun = decideTick({ plan, state, now });
+    } catch {
+      nextRun = { run: false, reason: 'error' };
+    }
+  }
+
+  // Today's progress
+  const todayStr = toLocalDateStr(now);
+  const todayEntry = plan && plan.days ? plan.days.find(d => d.date === todayStr) : null;
+  const todayQuota = todayEntry ? todayEntry.items.length : 0;
+  const todayAttempts = (state.history || []).filter(
+    h => h.at && toLocalDateStr(new Date(h.at)) === todayStr
+  );
+  const todayDone = new Set(
+    todayAttempts
+      .filter(h => h.result === 'ok' || h.result === 'submitted')
+      .map(h => h.examCode)
+  ).size;
+
+  // Lock snapshot
+  const locked   = isLocked();
+  const lockedBy = locked ? readLock() : null;
+
+  // Recent history tail (last 10)
+  const lastHistory = (state.history || []).slice(-10);
+
+  return { paused, locked, lockedBy, todayDone, todayQuota, nextRun, lastHistory };
+}
+
+// ---------------------------------------------------------------------------
+// toggleScheduler — plain JSON write, no lock acquisition
+// ---------------------------------------------------------------------------
+
+/**
+ * Pause or resume the scheduler by flipping state.paused.
+ * On=true → paused:false (running). On=false → paused:true (paused).
+ * No lock acquired — this is a single atomic JSON write.
+ *
+ * @param {boolean} on - true = resume (paused:false), false = pause (paused:true)
+ * @returns {{ paused: boolean }}
+ */
+function toggleScheduler(on) {
+  const state = loadState();
+  state.paused = !on;
+  saveState(state);
+  return { paused: state.paused };
+}
+
+// ---------------------------------------------------------------------------
+// runTema — acquires lock, spawns campus process
+// ---------------------------------------------------------------------------
+
+/**
+ * Run the exam pipeline for a specific topic.
+ * Acquires the lock, spawns the headless exam process, then releases the lock.
+ *
+ * @param {{ module: number, topic: number, grade: number }} opts
+ * @returns {{ ok: boolean, reason?: string, output?: string }}
+ */
+function runTema({ module: mod, topic, grade }) {
+  // Validate args before acquiring the lock
+  if (!Number.isInteger(mod) || mod < 1) {
+    return { ok: false, reason: 'invalid-args', detail: 'module must be a positive integer' };
+  }
+  if (!Number.isInteger(topic) || topic < 1) {
+    return { ok: false, reason: 'invalid-args', detail: 'topic must be a positive integer' };
+  }
+  if (![8, 9, 10].includes(grade)) {
+    return { ok: false, reason: 'invalid-args', detail: 'grade must be 8, 9, or 10' };
+  }
+
+  acquireLock('run-tema');
+  try {
+    const cmd = `claude -p "/hacer-tema-headless ${mod} ${topic} ${grade}" --settings .claude/settings.json --permission-mode dontAsk`;
+    const res = spawnSync(cmd, {
+      cwd: REPO_ROOT,
+      shell: true,
+      encoding: 'utf8',
+      timeout: 55 * 60 * 1000, // 55-minute ceiling (same as tick.js)
+    });
+
+    if (res.error) {
+      return { ok: false, reason: 'spawn-error', detail: String(res.error) };
+    }
+    if (res.status !== 0) {
+      return { ok: false, reason: 'non-zero-exit', code: res.status, stderr: res.stderr };
+    }
+
+    // Read result file if available
+    const resultPath = path.join(REPO_ROOT, 'dumps', `do-result-M${mod}T${topic}.json`);
+    let result = null;
+    if (fs.existsSync(resultPath)) {
+      try { result = JSON.parse(fs.readFileSync(resultPath, 'utf8')); } catch { /* ignore */ }
+    }
+
+    return { ok: true, result };
+  } finally {
+    releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// scanPending — acquires lock, spawns explore-pending
+// ---------------------------------------------------------------------------
+
+/**
+ * Invoke the explore-pending flow and return a summary of the latest pending dump.
+ * Acquires the lock to avoid concurrent campus access.
+ *
+ * @returns {{ ok: boolean, pendingCount?: number, reason?: string }}
+ */
+function scanPending() {
+  acquireLock('scan');
+  try {
+    const cmd = 'node src/navigator.js explore-pending no';
+    const res = spawnSync(cmd, {
+      cwd: REPO_ROOT,
+      shell: true,
+      encoding: 'utf8',
+      timeout: 6 * 60 * 1000, // 6-minute ceiling (mirrors tick.js resolveUnlockedExam)
+    });
+
+    if (res.error) {
+      return { ok: false, reason: 'spawn-error', detail: String(res.error) };
+    }
+    if (res.status !== 0) {
+      return { ok: false, reason: 'non-zero-exit', code: res.status, stderr: res.stderr };
+    }
+
+    // Find the latest pending dump
+    const dumpsDir = path.join(REPO_ROOT, 'dumps');
+    let latestPending = null;
+    if (fs.existsSync(dumpsDir)) {
+      const files = fs.readdirSync(dumpsDir)
+        .filter(f => f.startsWith('pending-') && f.endsWith('.json'))
+        .sort()
+        .reverse();
+      if (files.length > 0) {
+        try {
+          latestPending = JSON.parse(fs.readFileSync(path.join(dumpsDir, files[0]), 'utf8'));
+        } catch { /* ignore */ }
+      }
+    }
+
+    return { ok: true, pendingCount: Array.isArray(latestPending) ? latestPending.length : null };
+  } finally {
+    releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// hacerPendientes — Phase 2 STUB
+// ---------------------------------------------------------------------------
+
+/**
+ * Stub for the hacer-pendientes feature (Phase 2).
+ * BLOCKED until live campus recon confirms view-tracking via page.goto.
+ * Returns a not-implemented indicator without any side effects.
+ *
+ * @returns {{ ok: false, reason: string, note: string }}
+ */
+function hacerPendientes() {
+  return {
+    ok: false,
+    reason: 'phase-2-not-implemented',
+    note: 'blocked on campus recon — see sdd/control-panel/spec hacer-pendientes section',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Exports
+// ---------------------------------------------------------------------------
+
+module.exports = {
+  getStatus,
+  toggleScheduler,
+  runTema,
+  scanPending,
+  hacerPendientes,
+};
