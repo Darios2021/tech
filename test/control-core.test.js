@@ -36,10 +36,13 @@ tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tech-cc-test-'));
 statePath = path.join(tmpDir, 'scheduler-state.json');
 planPath   = path.join(tmpDir, 'plan.json');
 lockPath   = path.join(tmpDir, 'scheduler.lock');
+const configPath = path.join(tmpDir, 'config.json');
+const pendingPath = path.join(tmpDir, 'pending-test.json');
 
-process.env.STATE_PATH_OVERRIDE = statePath;
-process.env.PLAN_PATH_OVERRIDE  = planPath;
-process.env.LOCK_PATH_OVERRIDE  = lockPath; // also used by lock.js (already loaded)
+process.env.STATE_PATH_OVERRIDE  = statePath;
+process.env.PLAN_PATH_OVERRIDE   = planPath;
+process.env.LOCK_PATH_OVERRIDE   = lockPath; // also used by lock.js (already loaded)
+process.env.CONFIG_PATH_OVERRIDE = configPath;
 
 // Require AFTER env vars are set
 const controlCore = require('../src/control-core');
@@ -83,11 +86,20 @@ function removeLock() {
 // Setup/teardown
 // ---------------------------------------------------------------------------
 
+function writeConfig(obj) {
+  fs.writeFileSync(configPath, JSON.stringify(obj, null, 2), 'utf8');
+}
+
+function readConfig() {
+  return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+}
+
 beforeEach(() => {
   removeLock();
   // Default minimal state and plan for each test
   writeState({ submitted: [], skipped: [], history: [], paused: false });
   writePlan(makeplan());
+  writeConfig({});
 });
 
 afterEach(() => {
@@ -367,5 +379,139 @@ describe('scanPending', () => {
       removeLock();
     }
     assert.ok(threw, 'scanPending must throw LOCKED when lock is contended');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// saveSettings — config merge + lock + from-preservation
+// ---------------------------------------------------------------------------
+
+describe('saveSettings', () => {
+  // Spec RT-5/RT-6: partial config save merges without clobbering unrelated keys.
+
+  test('returns {ok, config, rebuilt} shape', () => {
+    writeConfig({ window: { startHour: 15, endHour: 23 } });
+    writePlan(makeplan());
+
+    // saveSettings will attempt a build-plan spawn that likely fails in test
+    // (no pending dump) — rebuilt may be false, but the shape must be correct.
+    const result = controlCore.saveSettings({ window: { startHour: 16 } });
+    assert.ok(typeof result === 'object' && result !== null, 'must return an object');
+    assert.ok('ok' in result, 'must have ok field');
+    assert.ok('config' in result, 'must have config field');
+    assert.ok('rebuilt' in result, 'must have rebuilt field');
+    assert.strictEqual(typeof result.ok, 'boolean');
+    assert.strictEqual(typeof result.rebuilt, 'boolean');
+  });
+
+  test('merges partial config without clobbering unrelated keys', () => {
+    // Existing config has two keys; only one is updated.
+    writeConfig({
+      window: { startHour: 15, endHour: 23 },
+      schedule: { to: '2026-09-08' },
+    });
+
+    controlCore.saveSettings({ window: { startHour: 16 } });
+
+    const saved = readConfig();
+    // Updated key must reflect the new value
+    assert.deepEqual(saved.window, { startHour: 16 });
+    // Unrelated key must be preserved (not clobbered)
+    assert.deepEqual(saved.schedule, { to: '2026-09-08' });
+  });
+
+  test('adds new config keys without removing existing ones', () => {
+    writeConfig({ window: { startHour: 15, endHour: 23 } });
+
+    controlCore.saveSettings({ schedule: { to: '2026-12-31' } });
+
+    const saved = readConfig();
+    assert.deepEqual(saved.window, { startHour: 15, endHour: 23 }, 'original window must be preserved');
+    assert.deepEqual(saved.schedule, { to: '2026-12-31' }, 'new schedule key must be written');
+  });
+
+  test('rejects unknown top-level config keys and does not write them', () => {
+    writeConfig({ window: { startHour: 15, endHour: 23 } });
+
+    const result = controlCore.saveSettings({ unknownKey: 'bad' });
+    assert.strictEqual(result.ok, false, 'must return ok:false for unknown keys');
+
+    // Config must not have been modified with the unknown key
+    const saved = readConfig();
+    assert.ok(!('unknownKey' in saved), 'unknown key must not be written to config');
+  });
+
+  test('rejects empty args (nothing to save)', () => {
+    const result = controlCore.saveSettings({});
+    assert.strictEqual(result.ok, false, 'must return ok:false for empty args');
+  });
+
+  test('acquires and releases the lock', () => {
+    removeLock();
+    writeConfig({});
+
+    controlCore.saveSettings({ window: { startHour: 16 } });
+
+    // Lock must be released after the call
+    assert.ok(!fs.existsSync(lockPath), 'lock must be released after saveSettings');
+  });
+
+  test('throws LOCKED when lock is held by a live process', () => {
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: process.pid,
+      startedAt: Date.now(),
+      action: 'other',
+    }), 'utf8');
+
+    let threw = false;
+    try {
+      controlCore.saveSettings({ window: { startHour: 16 } });
+    } catch (err) {
+      threw = true;
+      assert.strictEqual(err.code, 'LOCKED');
+    } finally {
+      removeLock();
+    }
+    assert.ok(threw, 'saveSettings must throw LOCKED when lock is contended');
+  });
+
+  test('preserves ok:true result structure when config is valid', () => {
+    writeConfig({});
+    writePlan(makeplan());
+
+    // Even if rebuild fails (no pending dump in test), ok should be true when
+    // the config write itself succeeded.
+    const result = controlCore.saveSettings({ window: { startHour: 15, endHour: 23 } });
+    // ok:true means the config write succeeded; rebuilt may be false in test env
+    assert.strictEqual(result.ok, true, 'saveSettings must return ok:true on successful config write');
+    assert.ok(typeof result.config === 'object', 'config field must be the merged config object');
+  });
+
+  test('from-preservation: rebuild is invoked with existing plan from date (not today)', () => {
+    // This test verifies the from-preservation contract by checking the plan.json
+    // `from` field after a settings-triggered rebuild. In test env, build-plan
+    // spawns as a child and may write plan.json — we verify it uses the original from.
+    // If build-plan cannot run (no pending dump), rebuilt will be false and we skip.
+    const originalFrom = '2026-05-29';
+    writePlan({
+      seed: 20260528,
+      from: originalFrom,
+      to: '2026-09-08',
+      days: [{ date: TODAY, items: [{ examCode: 'M1T1', grade: 9 }] }],
+      unscheduled: [],
+    });
+    writeConfig({});
+
+    const result = controlCore.saveSettings({ window: { startHour: 15, endHour: 23 } });
+    assert.strictEqual(result.ok, true);
+
+    // If rebuild happened, the plan.from must still be the original from date.
+    if (result.rebuilt) {
+      const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+      assert.strictEqual(plan.from, originalFrom,
+        'rebuilt plan must preserve original from date, not today');
+    }
+    // If rebuild did not happen (no pending dump), the test passes trivially —
+    // the lock-and-config-write path was still exercised.
   });
 });

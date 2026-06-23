@@ -68,6 +68,7 @@ function makeCore(overrides = {}) {
     toggleScheduler: overrides.toggleScheduler || ((on) => ({ paused: !on })),
     runTema: overrides.runTema || (() => ({ ok: true })),
     scanPending: overrides.scanPending || (() => ({ ok: true })),
+    saveSettings: overrides.saveSettings || ((args) => ({ ok: true, config: args, rebuilt: false })),
     hacerPendientes: overrides.hacerPendientes || (() => ({ error: 'not_implemented', reason: 'pending_recon' })),
   };
 }
@@ -297,5 +298,59 @@ describe('panel HTTP server — real port integration', () => {
     assert.strictEqual(r.status, 200);
     const body = await r.json();
     assert.ok(Object.prototype.hasOwnProperty.call(body, 'paused'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Unit tests — POST /action settings dispatch (spec RT-5/RT-6)
+// ---------------------------------------------------------------------------
+
+describe('handleRequest — POST /action settings', () => {
+  test('dispatches to saveSettings and returns 200 with ok:true on valid args', async () => {
+    let calledWith = null;
+    const core = makeCore({
+      saveSettings: (args) => { calledWith = args; return { ok: true, config: args, rebuilt: false }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { window: { startHour: 16 } } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    assert.deepEqual(calledWith, { window: { startHour: 16 } }, 'saveSettings must receive the args object');
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.ok, true);
+  });
+
+  test('returns 409 when saveSettings throws LOCKED', async () => {
+    const lockedBy = { pid: 99999, startedAt: Date.now(), action: 'run-tema' };
+    const core = makeCore({
+      saveSettings: () => {
+        const err = new Error('locked');
+        err.code = 'LOCKED';
+        err.lockedBy = lockedBy;
+        throw err;
+      },
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { window: { startHour: 16 } } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 409);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'locked');
+  });
+
+  test('unknown action settings is not confused with unknown top-level action', async () => {
+    // Verify the switch correctly routes 'settings' to saveSettings (not the default 400 branch)
+    let saveSettingsCalled = false;
+    const core = makeCore({
+      saveSettings: (args) => { saveSettingsCalled = true; return { ok: true, config: args, rebuilt: false }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'settings', args: { schedule: { to: '2026-12-31' } } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.ok(saveSettingsCalled, 'saveSettings must be called for action:settings');
+    assert.notStrictEqual(res.statusCode, 400, 'must not return 400 for valid settings action');
   });
 });

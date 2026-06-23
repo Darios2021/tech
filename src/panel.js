@@ -286,6 +286,9 @@ async function handleRequest(req, res, core) {
         case 'scan-pending':
           result = await Promise.resolve(core.scanPending());
           break;
+        case 'settings':
+          result = await Promise.resolve(core.saveSettings(args));
+          break;
         case 'hacer-pendientes':
           result = core.hacerPendientes();
           break;

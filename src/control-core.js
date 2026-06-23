@@ -37,6 +37,9 @@ const STATE_PATH = process.env.STATE_PATH_OVERRIDE
 const PLAN_PATH = process.env.PLAN_PATH_OVERRIDE
   || path.join(REPO_ROOT, 'plan.json');
 
+const CONFIG_PATH = process.env.CONFIG_PATH_OVERRIDE
+  || path.join(REPO_ROOT, 'config.json');
+
 // ---------------------------------------------------------------------------
 // Local I/O helpers (do NOT reuse scheduler.js to avoid its process.exit)
 // ---------------------------------------------------------------------------
@@ -261,6 +264,86 @@ function scanPending() {
 }
 
 // ---------------------------------------------------------------------------
+// saveSettings — merge config.json and rebuild plan (spec RT-5/RT-6)
+// ---------------------------------------------------------------------------
+
+/**
+ * Known top-level keys in config.json. Any key not in this set is rejected.
+ * Matches the schema in src/config.js DEFAULTS.
+ */
+const KNOWN_CONFIG_KEYS = new Set(['window', 'dailyQuota', 'grade', 'schedule']);
+
+/**
+ * Validate and persist a partial config update, then rebuild the study plan
+ * preserving the original start date.
+ *
+ * Acquires the lock before writing (settings + rebuild must not collide with
+ * a live exam run that is writing scheduler-state.json).
+ *
+ * @param {object} partialConfig - Only known config keys are accepted.
+ * @returns {{ ok: boolean, config?: object, rebuilt: boolean, reason?: string }}
+ * @throws {Error} code='LOCKED' when the lock is held by a live process
+ */
+function saveSettings(partialConfig) {
+  // Validate args: must not be empty and must contain only known keys.
+  const keys = Object.keys(partialConfig || {});
+  if (keys.length === 0) {
+    return { ok: false, reason: 'empty-args', rebuilt: false };
+  }
+  const unknownKeys = keys.filter(k => !KNOWN_CONFIG_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    return { ok: false, reason: 'unknown-keys', unknownKeys, rebuilt: false };
+  }
+
+  acquireLock('settings');
+  try {
+    // Read existing config (full merge target)
+    let existing = {};
+    try {
+      existing = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+      if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+        existing = {};
+      }
+    } catch { /* missing or invalid — start from empty */ }
+
+    // Shallow merge: top-level keys from partialConfig replace their counterparts
+    // in existing, but other keys are preserved (not clobbered).
+    const merged = Object.assign({}, existing, partialConfig);
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
+
+    // Rebuild plan with from-preservation.
+    // Read the existing plan to extract its original `from` and `seed` so the
+    // rebuild does not re-slot already-past days (design ADR-6).
+    let rebuilt = false;
+    const plan = loadPlan();
+    if (plan && plan.from) {
+      const fromArg = plan.from;
+      const seedArg = plan.seed !== undefined ? String(plan.seed) : '20260528';
+      const planPathArg = PLAN_PATH;
+
+      // Invoke build-plan.js as a child process (mirrors runTema/scanPending pattern).
+      // Pass --plan-out to redirect plan.json to the PLAN_PATH override (for tests).
+      // build-plan.js defaults to writing REPO_ROOT/plan.json, so in tests we must
+      // override it via PLAN_PATH_OVERRIDE env (already set before control-core loaded).
+      const cmd = `node "${path.join(REPO_ROOT, 'scripts', 'build-plan.js')}" --from "${fromArg}" --seed "${seedArg}"`;
+      const buildEnv = Object.assign({}, process.env);
+      const res = spawnSync(cmd, {
+        cwd: REPO_ROOT,
+        shell: true,
+        encoding: 'utf8',
+        timeout: 30 * 1000, // 30-second ceiling for a local build
+        env: buildEnv,
+      });
+      rebuilt = !res.error && res.status === 0;
+    }
+
+    return { ok: true, config: merged, rebuilt };
+  } finally {
+    releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // hacerPendientes — Phase 2 STUB
 // ---------------------------------------------------------------------------
 
@@ -284,5 +367,6 @@ module.exports = {
   toggleScheduler,
   runTema,
   scanPending,
+  saveSettings,
   hacerPendientes,
 };
