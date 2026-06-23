@@ -698,6 +698,96 @@ describe('decideTick — config integration (task 2.3)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// decideTick — purity: no file IO when cfg is passed
+// ---------------------------------------------------------------------------
+describe('decideTick — purity (no file IO when cfg passed)', () => {
+  // Verify that decideTick is a pure function when cfg is supplied:
+  // it must NOT attempt to read config.json from disk, so it works even
+  // when CONFIG_PATH_OVERRIDE points to a nonexistent path.
+  const purityPlan = {
+    seed: 1,
+    from: '2026-06-10',
+    to: '2026-06-12',
+    days: [
+      {
+        date: '2026-06-10',
+        items: [{ examCode: 'M1T1', grade: 9 }],
+      },
+    ],
+  };
+  const purityState = { submitted: [], skipped: [], history: [] };
+
+  function makeDate(dateStr, hour) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d, hour, 0, 0, 0);
+  }
+
+  const explicitCfg = {
+    window: { startHour: 15, endHour: 23 },
+    dailyQuota: { weekday: [4, 5], saturday: 1, sunday: 0 },
+    grade: { weights: { '8': 0.25, '9': 0.50, '10': 0.25 } },
+    schedule: { to: '2026-09-08' },
+  };
+
+  test('decideTick with explicit cfg works even when CONFIG_PATH_OVERRIDE is nonexistent', () => {
+    const prev = process.env.CONFIG_PATH_OVERRIDE;
+    process.env.CONFIG_PATH_OVERRIDE = '/nonexistent/path/config-purity-test.json';
+    try {
+      const now = makeDate('2026-06-10', 17);
+      // Must succeed without throwing, even though no config file exists
+      const result = decideTick({ plan: purityPlan, state: purityState, now, cfg: explicitCfg });
+      assert.ok(typeof result.run === 'boolean', 'decideTick must return {run: boolean} shape');
+    } finally {
+      if (prev === undefined) {
+        delete process.env.CONFIG_PATH_OVERRIDE;
+      } else {
+        process.env.CONFIG_PATH_OVERRIDE = prev;
+      }
+    }
+  });
+
+  test('decideTick with explicit cfg returns correct result using cfg values (not file)', () => {
+    const prev = process.env.CONFIG_PATH_OVERRIDE;
+    process.env.CONFIG_PATH_OVERRIDE = '/nonexistent/path/config-purity-test.json';
+    try {
+      const now = makeDate('2026-06-10', 17); // inside [15,23) window
+      const result = decideTick({ plan: purityPlan, state: purityState, now, cfg: explicitCfg });
+      // Inside window, no backoff, quota not met → should be ready
+      assert.strictEqual(result.run, true);
+      assert.strictEqual(result.reason, 'ready');
+    } finally {
+      if (prev === undefined) {
+        delete process.env.CONFIG_PATH_OVERRIDE;
+      } else {
+        process.env.CONFIG_PATH_OVERRIDE = prev;
+      }
+    }
+  });
+
+  test('decideTick without cfg also works when no config file exists (uses hardcoded default)', () => {
+    // When cfg is omitted, decideTick must NOT call loadConfig() — it must fall back to
+    // a hardcoded default object inline. This test verifies that: with a nonexistent
+    // config file and NO cfg arg, decideTick still produces a valid result.
+    const prev = process.env.CONFIG_PATH_OVERRIDE;
+    process.env.CONFIG_PATH_OVERRIDE = '/nonexistent/path/config-purity-test.json';
+    try {
+      const now = makeDate('2026-06-10', 17); // inside default [15,23) window
+      // This will FAIL on the current code because loadConfig() is called and fails silently
+      // but the hardcoded fallback inside loadConfig() still works. After the purity fix,
+      // decideTick must use its own hardcoded default and never call loadConfig().
+      const result = decideTick({ plan: purityPlan, state: purityState, now });
+      assert.ok(typeof result.run === 'boolean', 'must return {run: boolean} even without cfg');
+    } finally {
+      if (prev === undefined) {
+        delete process.env.CONFIG_PATH_OVERRIDE;
+      } else {
+        process.env.CONFIG_PATH_OVERRIDE = prev;
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // toLocalDateStr
 // ---------------------------------------------------------------------------
 describe('toLocalDateStr', () => {

@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { decideTick, recordResult } = require('../src/scheduler-core');
+const { loadConfig } = require('../src/config');
 const { telegramHealthcheck, telegramSend, formatRescueMessage } = require('../src/notify');
 const { isLocked, acquireLock, releaseLock } = require('../src/lock');
 
@@ -176,8 +177,9 @@ async function notifyRescue(code, reason, remainingSec) {
 (async () => {
   const plan = loadPlan();
   let state = loadState();
+  const cfg = loadConfig();
 
-  const decision = decideTick({ plan, state, now: NOW });
+  const decision = decideTick({ plan, state, now: NOW, cfg });
   if (!decision.run) {
     log(`sin acción: ${decision.reason}${decision.nextEligibleAt ? ` (próximo: ${decision.nextEligibleAt})` : ''}`);
     return;

@@ -1,7 +1,5 @@
 'use strict';
 
-const { loadConfig } = require('./config');
-
 // ---------------------------------------------------------------------------
 // Deterministic PRNG — standard mulberry32
 // ---------------------------------------------------------------------------
@@ -41,6 +39,22 @@ const FIXED_DAYS_OFF = [
 ];
 
 const FIXED_DAYS_OFF_SET = new Set(FIXED_DAYS_OFF);
+
+// ---------------------------------------------------------------------------
+// Config defaults for decideTick (hardcoded fallback — no file IO)
+//
+// These match the values in src/config.js DEFAULTS. Callers (tick.js,
+// control-core.getStatus) should load config and pass `cfg` explicitly; when
+// they omit it (e.g. in tests or legacy call sites) these defaults preserve
+// the original behavior without reading from disk.
+// ---------------------------------------------------------------------------
+
+const DECIDE_TICK_DEFAULTS = {
+  window: { startHour: 15, endHour: 23 },
+  dailyQuota: { weekday: [4, 5], saturday: 1, sunday: 0 },
+  grade: { weights: { '8': 0.25, '9': 0.50, '10': 0.25 } },
+  schedule: { to: '2026-09-08' },
+};
 
 // ---------------------------------------------------------------------------
 // Date helpers
@@ -240,9 +254,11 @@ function decideTick({ plan, state, now, minGapMinutes = 90, cfg }) {
     return { run: false, reason: 'paused' };
   }
 
-  // Resolve config: use the explicitly passed cfg, or load from file (default).
-  // Tests can pass a cfg object directly to avoid touching the real config.json.
-  const resolvedCfg = cfg || loadConfig();
+  // Resolve config: use the explicitly passed cfg, or fall back to the
+  // hardcoded defaults (NO file IO). Callers should load config and pass cfg;
+  // when cfg is omitted (legacy / tests), the hardcoded defaults preserve the
+  // original behavior without any dependency on config.js or the filesystem.
+  const resolvedCfg = cfg || DECIDE_TICK_DEFAULTS;
   const { startHour, endHour } = resolvedCfg.window;
 
   if (!isWithinWindow(now, startHour, endHour)) {

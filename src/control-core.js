@@ -21,6 +21,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const { decideTick, toLocalDateStr } = require('./scheduler-core');
+const { loadConfig } = require('./config');
 const { acquireLock, releaseLock, isLocked, readLock } = require('./lock');
 
 const REPO_ROOT = path.join(__dirname, '..');
@@ -90,11 +91,13 @@ function getStatus() {
 
   const paused = Boolean(state.paused);
 
-  // Derive scheduling decision (pure, cheap)
+  // Derive scheduling decision (pure, cheap). Load config here and pass it
+  // so decideTick stays pure (no file IO inside the pure function).
+  const cfg = loadConfig();
   let nextRun = null;
   if (plan) {
     try {
-      nextRun = decideTick({ plan, state, now });
+      nextRun = decideTick({ plan, state, now, cfg });
     } catch {
       nextRun = { run: false, reason: 'error' };
     }
