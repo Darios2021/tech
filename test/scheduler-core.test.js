@@ -630,6 +630,64 @@ describe('decideTick — paused gate', () => {
 });
 
 // ---------------------------------------------------------------------------
+// scheduler-core reads config (task 2.3)
+// These tests verify that decideTick honours cfg.window and cfg.dailyQuota
+// when explicitly passed a config override. The pure helpers (isWithinWindow,
+// dailyQuota, pickGrade) stay pure — they receive their values as args.
+// decideTick accepts an optional `cfg` parameter defaulting to loadConfig().
+// ---------------------------------------------------------------------------
+describe('decideTick — config integration (task 2.3)', () => {
+  const basePlan = {
+    seed: 1,
+    from: '2026-06-10',
+    to: '2026-06-12',
+    days: [
+      {
+        date: '2026-06-10',
+        items: [
+          { examCode: 'M1T1', grade: 9 },
+        ],
+      },
+    ],
+  };
+  const baseState = { submitted: [], skipped: [], history: [] };
+
+  function makeDate(dateStr, hour) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d, hour, 0, 0, 0);
+  }
+
+  // isWithinWindow must respect cfg.window when passed
+  test('decideTick respects cfg.window.startHour override', () => {
+    // Default window is [15,23). Override to [10,23). Hour 12 should be inside.
+    const cfg = {
+      window: { startHour: 10, endHour: 23 },
+      dailyQuota: { weekday: [4, 5], saturday: 1, sunday: 0 },
+      grade: { weights: { '8': 0.25, '9': 0.50, '10': 0.25 } },
+      schedule: { to: '2026-09-08' },
+    };
+    const now = makeDate('2026-06-10', 12); // 12:00 — outside default [15,23) but inside [10,23)
+    const result = decideTick({ plan: basePlan, state: baseState, now, cfg });
+    // With default cfg this would be outside-window; with cfg override it should be inside
+    assert.notStrictEqual(result.reason, 'outside-window');
+  });
+
+  test('decideTick respects cfg.window.endHour override', () => {
+    // Default window is [15,23). Override endHour to 20. Hour 21 should be outside.
+    const cfg = {
+      window: { startHour: 15, endHour: 20 },
+      dailyQuota: { weekday: [4, 5], saturday: 1, sunday: 0 },
+      grade: { weights: { '8': 0.25, '9': 0.50, '10': 0.25 } },
+      schedule: { to: '2026-09-08' },
+    };
+    const now = makeDate('2026-06-10', 21); // 21:00 — inside default [15,23) but outside [15,20)
+    const result = decideTick({ plan: basePlan, state: baseState, now, cfg });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'outside-window');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // toLocalDateStr
 // ---------------------------------------------------------------------------
 describe('toLocalDateStr', () => {

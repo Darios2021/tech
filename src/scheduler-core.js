@@ -1,5 +1,7 @@
 'use strict';
 
+const { loadConfig } = require('./config');
+
 // ---------------------------------------------------------------------------
 // Deterministic PRNG — standard mulberry32
 // ---------------------------------------------------------------------------
@@ -95,12 +97,15 @@ function isSaturday(dateStr) {
 // ---------------------------------------------------------------------------
 
 /**
- * True if `now` is within the study window [15:00, 23:00) local time.
+ * True if `now` is within the configured study window.
+ * Defaults to [15:00, 23:00) local time when startHour/endHour are not provided.
  * @param {Date} now
+ * @param {number} [startHour=15]
+ * @param {number} [endHour=23]
  */
-function isWithinWindow(now) {
+function isWithinWindow(now, startHour = 15, endHour = 23) {
   const h = now.getHours();
-  return h >= 15 && h < 23;
+  return h >= startHour && h < endHour;
 }
 
 // ---------------------------------------------------------------------------
@@ -229,13 +234,18 @@ function buildPlan({ pending, seed = 20260528, from, to = '2026-09-08' }) {
  * @param {number} [opts.minGapMinutes=90] - Minimum gap between two exams the same day (verisimilitude)
  * @returns {{ run: boolean, reason: string, grade?: number, nextEligibleAt?: string }}
  */
-function decideTick({ plan, state, now, minGapMinutes = 90 }) {
+function decideTick({ plan, state, now, minGapMinutes = 90, cfg }) {
   // Paused gate — MUST be first, before any other check (spec: Scheduler Pause Gate)
   if (state.paused) {
     return { run: false, reason: 'paused' };
   }
 
-  if (!isWithinWindow(now)) {
+  // Resolve config: use the explicitly passed cfg, or load from file (default).
+  // Tests can pass a cfg object directly to avoid touching the real config.json.
+  const resolvedCfg = cfg || loadConfig();
+  const { startHour, endHour } = resolvedCfg.window;
+
+  if (!isWithinWindow(now, startHour, endHour)) {
     return { run: false, reason: 'outside-window' };
   }
 
