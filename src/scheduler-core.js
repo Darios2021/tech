@@ -230,6 +230,11 @@ function buildPlan({ pending, seed = 20260528, from, to = '2026-09-08' }) {
  * @returns {{ run: boolean, reason: string, grade?: number, nextEligibleAt?: string }}
  */
 function decideTick({ plan, state, now, minGapMinutes = 90 }) {
+  // Paused gate — MUST be first, before any other check (spec: Scheduler Pause Gate)
+  if (state.paused) {
+    return { run: false, reason: 'paused' };
+  }
+
   if (!isWithinWindow(now)) {
     return { run: false, reason: 'outside-window' };
   }

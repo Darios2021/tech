@@ -565,6 +565,71 @@ describe('computeSafetyMargin', () => {
 });
 
 // ---------------------------------------------------------------------------
+// decideTick — paused gate (spec: Scheduler Pause Gate, all 4 scenarios)
+// ---------------------------------------------------------------------------
+describe('decideTick — paused gate', () => {
+  const inWindowPlan = {
+    seed: 1,
+    from: '2026-06-10',
+    to: '2026-06-12',
+    days: [
+      {
+        date: '2026-06-10',
+        items: [
+          { examCode: 'M1T1', grade: 9 },
+          { examCode: 'M1T2', grade: 8 },
+        ],
+      },
+    ],
+  };
+
+  function makeDate(dateStr, hour) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d, hour, 0, 0, 0);
+  }
+
+  const baseState = { submitted: [], skipped: [], history: [], paused: false };
+
+  // Scenario 1: paused:true inside window → {run:false, reason:'paused'}
+  test('paused:true blocks tick even when inside the study window', () => {
+    const now = makeDate('2026-06-10', 17); // 17:00, inside [15,23)
+    const state = { ...baseState, paused: true };
+    const result = decideTick({ plan: inWindowPlan, state, now });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'paused');
+  });
+
+  // Scenario 2: paused:true outside window → still {run:false, reason:'paused'}
+  test('paused:true blocks tick even when outside the study window', () => {
+    const now = makeDate('2026-06-10', 14); // 14:00, before window
+    const state = { ...baseState, paused: true };
+    const result = decideTick({ plan: inWindowPlan, state, now });
+    assert.strictEqual(result.run, false);
+    assert.strictEqual(result.reason, 'paused');
+  });
+
+  // Scenario 3: paused:false with valid conditions → does NOT return 'paused'
+  test('paused:false with valid conditions proceeds to evaluate remaining gates', () => {
+    const now = makeDate('2026-06-10', 17);
+    const state = { ...baseState, paused: false };
+    const result = decideTick({ plan: inWindowPlan, state, now });
+    assert.notStrictEqual(result.reason, 'paused');
+    // Should reach 'ready' (quota not met, inside window, no backoff, no gap)
+    assert.strictEqual(result.run, true);
+    assert.strictEqual(result.reason, 'ready');
+  });
+
+  // Scenario 4: missing paused field defaults to false (no error, normal gating)
+  test('missing paused field defaults to false (no error, normal gating applies)', () => {
+    const now = makeDate('2026-06-10', 17);
+    const state = { submitted: [], skipped: [], history: [] }; // no paused key
+    const result = decideTick({ plan: inWindowPlan, state, now });
+    assert.notStrictEqual(result.reason, 'paused');
+    assert.strictEqual(result.run, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // toLocalDateStr
 // ---------------------------------------------------------------------------
 describe('toLocalDateStr', () => {
