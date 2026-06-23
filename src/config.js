@@ -65,15 +65,17 @@ function deepMerge(target, source) {
   for (const key of Object.keys(source)) {
     const tv = target[key];
     const sv = source[key];
-    if (
-      sv !== null
-      && typeof sv === 'object'
-      && !Array.isArray(sv)
-      && tv !== null
-      && typeof tv === 'object'
-      && !Array.isArray(tv)
-    ) {
+    const svIsPlainObject = sv !== null && typeof sv === 'object' && !Array.isArray(sv);
+    const tvIsPlainObject = tv !== null && typeof tv === 'object' && !Array.isArray(tv);
+
+    if (svIsPlainObject && tvIsPlainObject) {
+      // Both sides are plain objects — recurse to merge nested keys.
       result[key] = deepMerge(tv, sv);
+    } else if (tvIsPlainObject && !svIsPlainObject) {
+      // The default expects a plain object but the override is null/primitive/array.
+      // Keep the default to avoid downstream destructuring errors (e.g. `window: null`
+      // crashing `const { startHour } = resolvedCfg.window`).
+      result[key] = tv;
     } else {
       result[key] = sv;
     }

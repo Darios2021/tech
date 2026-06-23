@@ -142,13 +142,18 @@ async function refresh() {
 
     const logEl = document.getElementById('log-tail');
     const entries = (s.lastResults || []).slice(-10).reverse();
+    // Escape HTML to prevent DOM XSS from state file values (examCode/result/grade).
+    function esc(v) {
+      return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
     logEl.innerHTML = entries.length
-      ? entries.map(e =>
-          '<div class="log-entry ' + (e.result === 'ok' || e.result === 'submitted' ? 'log-ok' : 'log-err') + '">'
-          + (e.at || '').replace('T', ' ').slice(0, 19) + ' '
-          + (e.examCode || '') + ' → ' + (e.result || '') + ' (grade ' + (e.grade || '') + ')'
-          + '</div>'
-        ).join('')
+      ? entries.map(e => {
+          const cls = (e.result === 'ok' || e.result === 'submitted') ? 'log-ok' : 'log-err';
+          const ts = esc((e.at || '').replace('T', ' ').slice(0, 19));
+          return '<div class="log-entry ' + cls + '">'
+            + ts + ' ' + esc(e.examCode || '') + ' → ' + esc(e.result || '') + ' (grade ' + esc(e.grade || '') + ')'
+            + '</div>';
+        }).join('')
       : '<div>–</div>';
   } catch (e) {
     errBar.textContent = 'Status fetch failed: ' + e.message;
@@ -223,12 +228,31 @@ async function handleRequest(req, res, core) {
   // POST /action
   // -------------------------------------------------------------------------
   if (method === 'POST' && url === '/action') {
-    // Collect body
+    // Collect body with a 64 KB size cap and an error handler so the Promise
+    // always settles (no hang if the client disconnects before sending 'end').
+    const MAX_BODY = 64 * 1024; // 64 KB — more than enough for any action payload
     let raw = '';
+    let bodyErr = null;
     await new Promise((resolve) => {
-      req.on('data', chunk => { raw += chunk; });
+      req.on('data', chunk => {
+        raw += chunk;
+        if (raw.length > MAX_BODY) {
+          bodyErr = new Error('request body too large');
+          req.destroy();
+          resolve();
+        }
+      });
       req.on('end', resolve);
+      req.on('error', (e) => { bodyErr = e; resolve(); });
     });
+
+    if (bodyErr) {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'bad_request', message: bodyErr.message }));
+      }
+      return;
+    }
 
     // Parse JSON
     let body;
@@ -247,6 +271,13 @@ async function handleRequest(req, res, core) {
     try {
       switch (action) {
         case 'toggle-scheduler':
+          // `on` must be an explicit boolean. Missing or non-boolean `args.on`
+          // returns 400 rather than silently defaulting to pause.
+          if (typeof args.on !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'bad_request', message: 'args.on must be a boolean' }));
+            return;
+          }
           result = core.toggleScheduler(args.on);
           break;
         case 'run-tema':

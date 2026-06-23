@@ -208,9 +208,14 @@ async function notifyRescue(code, reason, remainingSec) {
     return;
   }
 
-  // Acquire the lock before any campus-touching work so panel actions see us as active.
-  acquireLock('tick');
+  // Acquire the lock inside the try/finally so a TOCTOU throw from acquireLock
+  // (the write-then-reread race path) is caught by the finally and releaseLock()
+  // is skipped when no lock was actually taken (lockAcquired flag guards this).
+  let lockAcquired = false;
   try {
+    acquireLock('tick');
+    lockAcquired = true;
+
     // Resolve the live unlocked exam (one scan, only now that we've decided to run).
     const examCode = resolveUnlockedExam();
     if (!examCode) {
@@ -239,7 +244,14 @@ async function notifyRescue(code, reason, remainingSec) {
     saveState(state);
     log(`⚠️ ${examCode} NO entregado (${reason}). Backoff agendado. Mando rescate por Telegram.`);
     await notifyRescue(examCode, reason, remaining);
+  } catch (err) {
+    if (err.code === 'LOCKED') {
+      // TOCTOU race: acquireLock detected a foreign PID after writing — skip this tick.
+      log(`ocupado por acción manual (carrera de candado), salteo este tick`);
+      return;
+    }
+    throw err; // re-throw unexpected errors so Task Scheduler logs them
   } finally {
-    releaseLock();
+    if (lockAcquired) releaseLock();
   }
 })();

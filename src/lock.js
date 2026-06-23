@@ -99,8 +99,11 @@ function acquireLock(action) {
   // check and our writeFileSync, the file will contain a foreign PID.
   const back = readLock();
   if (!back || back.pid !== process.pid) {
-    // Our write may be orphaned — clean it up so we don't leave a stuck lock.
-    releaseLock();
+    // If the file is absent (!back) our write was already gone — nothing to clean up.
+    // If back.pid !== process.pid the file holds the WINNER's valid lock entry — do NOT
+    // delete it (that would break the winner's campus session). Our own write was
+    // overwritten; no orphan remains on our side.
+    if (!back) releaseLock(); // file absent: safe no-op, just ensures consistency
     const err = new Error('lock-race');
     err.code = 'LOCKED';
     throw err;

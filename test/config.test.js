@@ -135,4 +135,29 @@ describe('loadConfig', () => {
     assert.deepStrictEqual(cfg.dailyQuota.weekday, [4, 5]);
     assert.strictEqual(cfg.schedule.to, '2026-09-08');
   });
+
+  // ---------------------------------------------------------------------------
+  // Hardening: a key whose default is a plain object must NOT be overwritten
+  // with null or a primitive — keep the default to prevent downstream TypeError.
+  // e.g. `window: null` would crash `const { startHour } = resolvedCfg.window`.
+  // ---------------------------------------------------------------------------
+  test('window: null in config falls back to default window (no downstream TypeError)', () => {
+    writeTmpConfig({ window: null });
+    const { loadConfig } = require('../src/config');
+    const cfg = loadConfig();
+
+    // Must not crash. Must return the hardcoded default window object.
+    assert.ok(typeof cfg.window === 'object' && cfg.window !== null, 'window must be a plain object');
+    assert.strictEqual(cfg.window.startHour, 15);
+    assert.strictEqual(cfg.window.endHour, 23);
+  });
+
+  test('dailyQuota: "bad" (wrong type) in config falls back to default dailyQuota object', () => {
+    writeTmpConfig({ dailyQuota: 'bad' });
+    const { loadConfig } = require('../src/config');
+    const cfg = loadConfig();
+
+    assert.ok(typeof cfg.dailyQuota === 'object' && cfg.dailyQuota !== null);
+    assert.deepStrictEqual(cfg.dailyQuota.weekday, [4, 5]);
+  });
 });

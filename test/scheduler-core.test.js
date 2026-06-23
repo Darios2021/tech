@@ -590,11 +590,21 @@ describe('decideTick — paused gate', () => {
 
   const baseState = { submitted: [], skipped: [], history: [], paused: false };
 
+  // Explicit cfg keeps these tests isolated from the real config.json on disk.
+  // Without it, decideTick calls loadConfig() which reads config.json — if that
+  // file is changed, the tests silently break (hidden environmental dependency).
+  const defaultCfg = {
+    window: { startHour: 15, endHour: 23 },
+    dailyQuota: { weekday: [4, 5], saturday: 1, sunday: 0 },
+    grade: { weights: { '8': 0.25, '9': 0.50, '10': 0.25 } },
+    schedule: { to: '2026-09-08' },
+  };
+
   // Scenario 1: paused:true inside window → {run:false, reason:'paused'}
   test('paused:true blocks tick even when inside the study window', () => {
     const now = makeDate('2026-06-10', 17); // 17:00, inside [15,23)
     const state = { ...baseState, paused: true };
-    const result = decideTick({ plan: inWindowPlan, state, now });
+    const result = decideTick({ plan: inWindowPlan, state, now, cfg: defaultCfg });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'paused');
   });
@@ -603,7 +613,7 @@ describe('decideTick — paused gate', () => {
   test('paused:true blocks tick even when outside the study window', () => {
     const now = makeDate('2026-06-10', 14); // 14:00, before window
     const state = { ...baseState, paused: true };
-    const result = decideTick({ plan: inWindowPlan, state, now });
+    const result = decideTick({ plan: inWindowPlan, state, now, cfg: defaultCfg });
     assert.strictEqual(result.run, false);
     assert.strictEqual(result.reason, 'paused');
   });
@@ -612,7 +622,7 @@ describe('decideTick — paused gate', () => {
   test('paused:false with valid conditions proceeds to evaluate remaining gates', () => {
     const now = makeDate('2026-06-10', 17);
     const state = { ...baseState, paused: false };
-    const result = decideTick({ plan: inWindowPlan, state, now });
+    const result = decideTick({ plan: inWindowPlan, state, now, cfg: defaultCfg });
     assert.notStrictEqual(result.reason, 'paused');
     // Should reach 'ready' (quota not met, inside window, no backoff, no gap)
     assert.strictEqual(result.run, true);
@@ -623,7 +633,7 @@ describe('decideTick — paused gate', () => {
   test('missing paused field defaults to false (no error, normal gating applies)', () => {
     const now = makeDate('2026-06-10', 17);
     const state = { submitted: [], skipped: [], history: [] }; // no paused key
-    const result = decideTick({ plan: inWindowPlan, state, now });
+    const result = decideTick({ plan: inWindowPlan, state, now, cfg: defaultCfg });
     assert.notStrictEqual(result.reason, 'paused');
     assert.strictEqual(result.run, true);
   });
