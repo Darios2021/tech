@@ -69,12 +69,19 @@ function loadPlan() {
 // ---------------------------------------------------------------------------
 
 /**
- * Returns a lightweight snapshot of the scheduler's current state.
+ * Returns a snapshot of the scheduler's current state.
  * Safe to poll — no lock acquired, no side effects.
  *
- * @returns {{ paused: boolean, locked: boolean, lockedBy: object|null,
+ * Required fields per spec GET /status contract:
+ *   { paused, nextRun, progress, lastResults, locked }
+ * Additional fields are included as a superset for richer panel display.
+ *
+ * @returns {{ paused: boolean, nextRun: object|null,
+ *             progress: { done: number, quota: number },
+ *             lastResults: any[],
+ *             locked: boolean, lockedBy: object|null,
  *             todayDone: number, todayQuota: number,
- *             nextRun: object, lastHistory: any[] }}
+ *             lastHistory: any[] }}
  */
 function getStatus() {
   const state = loadState();
@@ -106,14 +113,18 @@ function getStatus() {
       .map(h => h.examCode)
   ).size;
 
-  // Lock snapshot
+  // Spec-required progress shape
+  const progress = { done: todayDone, quota: todayQuota };
+
+  // Lock snapshot — lockedBy uses startedAt per spec contract
   const locked   = isLocked();
   const lockedBy = locked ? readLock() : null;
 
-  // Recent history tail (last 10)
+  // Recent history tail (last 10) — also surfaced as lastResults (spec name)
   const lastHistory = (state.history || []).slice(-10);
+  const lastResults = lastHistory;
 
-  return { paused, locked, lockedBy, todayDone, todayQuota, nextRun, lastHistory };
+  return { paused, nextRun, progress, lastResults, locked, lockedBy, todayDone, todayQuota, lastHistory };
 }
 
 // ---------------------------------------------------------------------------
@@ -123,12 +134,17 @@ function getStatus() {
 /**
  * Pause or resume the scheduler by flipping state.paused.
  * On=true → paused:false (running). On=false → paused:true (paused).
- * No lock acquired — this is a single atomic JSON write.
+ * No lock acquired — pausing must work even during a locked run.
+ *
+ * Atomic-ish: re-reads state immediately before saving and patches ONLY the
+ * `paused` field to minimize clobbering tick.js history writes.
  *
  * @param {boolean} on - true = resume (paused:false), false = pause (paused:true)
  * @returns {{ paused: boolean }}
  */
 function toggleScheduler(on) {
+  // Re-read immediately before saving to get the freshest copy (minimises
+  // clobber window against tick.js concurrent history writes).
   const state = loadState();
   state.paused = !on;
   saveState(state);
@@ -145,6 +161,8 @@ function toggleScheduler(on) {
  *
  * @param {{ module: number, topic: number, grade: number }} opts
  * @returns {{ ok: boolean, reason?: string, output?: string }}
+ * @throws {Error} code='LOCKED', err.lockedBy={pid,startedAt,action} when the lock
+ *                 is held by a live process (lock contention)
  */
 function runTema({ module: mod, topic, grade }) {
   // Validate args before acquiring the lock
@@ -197,6 +215,8 @@ function runTema({ module: mod, topic, grade }) {
  * Acquires the lock to avoid concurrent campus access.
  *
  * @returns {{ ok: boolean, pendingCount?: number, reason?: string }}
+ * @throws {Error} code='LOCKED', err.lockedBy={pid,startedAt,action} when the lock
+ *                 is held by a live process (lock contention)
  */
 function scanPending() {
   acquireLock('scan');
@@ -244,16 +264,12 @@ function scanPending() {
 /**
  * Stub for the hacer-pendientes feature (Phase 2).
  * BLOCKED until live campus recon confirms view-tracking via page.goto.
- * Returns a not-implemented indicator without any side effects.
+ * Returns the exact spec contract without any side effects.
  *
- * @returns {{ ok: false, reason: string, note: string }}
+ * @returns {{ error: 'not_implemented', reason: 'pending_recon' }}
  */
 function hacerPendientes() {
-  return {
-    ok: false,
-    reason: 'phase-2-not-implemented',
-    note: 'blocked on campus recon — see sdd/control-panel/spec hacer-pendientes section',
-  };
+  return { error: 'not_implemented', reason: 'pending_recon' };
 }
 
 // ---------------------------------------------------------------------------

@@ -4,11 +4,14 @@
  * Shared concurrency lock for scheduler actions.
  *
  * Lock file location: dumps/scheduler.lock (default), or LOCK_PATH_OVERRIDE env var
- * for testing. Lock payload: { pid, epoch, action }.
+ * for testing. Lock payload: { pid, startedAt, action }.
  *
  * Stale detection: a lock is stale (reclaimable) if:
  *   - The recorded PID is not running (process.kill(pid, 0) throws ESRCH), OR
- *   - The epoch is older than 70 minutes (exam + margin ceiling).
+ *   - startedAt is older than 70 minutes (exam + margin ceiling).
+ *   NOTE: process.kill(pid, 0) throwing EPERM means the process EXISTS but is owned
+ *   by another user — treat as alive (still locked). Only ESRCH means the process is
+ *   gone (stale).
  *
  * TOCTOU mitigation: after writing the lock file, re-read it and compare PIDs.
  * If the re-read shows a foreign PID, throw LOCKED (another process won the race).
@@ -33,7 +36,7 @@ const STALE_MS = 70 * 60 * 1000; // 70 minutes in milliseconds
 
 /**
  * Read and parse the lock file. Returns the payload object or null if absent/invalid.
- * @returns {{ pid: number, epoch: number, action: string } | null}
+ * @returns {{ pid: number, startedAt: number, action: string } | null}
  */
 function readLock() {
   try {
@@ -53,14 +56,17 @@ function isLocked() {
   if (!l) return false;
 
   // Stale by age (> 70 minutes)
-  if (Date.now() - l.epoch > STALE_MS) return false;
+  if (Date.now() - l.startedAt > STALE_MS) return false;
 
-  // Stale by dead PID
+  // PID liveness check: signal 0 = existence check, no actual signal sent.
+  // EPERM means the process EXISTS (owned by another user) → treat as alive.
+  // ESRCH means the process is gone → stale.
   try {
-    process.kill(l.pid, 0); // signal 0 = existence check, no actual signal sent
-    return true;             // PID is alive
-  } catch {
-    return false;            // ESRCH = no such process → stale
+    process.kill(l.pid, 0);
+    return true; // PID is alive
+  } catch (e) {
+    if (e.code === 'EPERM') return true; // exists, different owner → still locked
+    return false;                         // ESRCH = no such process → stale
   }
 }
 
@@ -70,25 +76,31 @@ function isLocked() {
  *
  * Reclaims stale locks automatically (by overwriting them) before writing.
  * Uses a write-then-re-read-then-compare-PID pattern to narrow the TOCTOU window.
+ * On TOCTOU race detection, calls releaseLock() before throwing to avoid orphaning
+ * our own PID in the file.
  *
  * @param {string} action - Human-readable label for who holds the lock
- * @throws {Error} code='LOCKED' if the lock is live, or if TOCTOU re-read detects a race
+ * @throws {Error} code='LOCKED', err.lockedBy={pid,startedAt,action} if the lock is live,
+ *                 or if TOCTOU re-read detects a race
  */
 function acquireLock(action) {
   if (isLocked()) {
     const err = new Error('locked');
     err.code = 'LOCKED';
+    err.lockedBy = readLock(); // attach for panel.js 409 body without a second read
     throw err;
   }
 
   // Write our lock entry
-  const payload = JSON.stringify({ pid: process.pid, epoch: Date.now(), action });
+  const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now(), action });
   fs.writeFileSync(LOCK_PATH, payload, 'utf8');
 
   // Re-read to detect TOCTOU races: if another process wrote between our isLocked()
   // check and our writeFileSync, the file will contain a foreign PID.
   const back = readLock();
   if (!back || back.pid !== process.pid) {
+    // Our write may be orphaned — clean it up so we don't leave a stuck lock.
+    releaseLock();
     const err = new Error('lock-race');
     err.code = 'LOCKED';
     throw err;

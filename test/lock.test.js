@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawnSync } = require('child_process');
 
 // ---------------------------------------------------------------------------
 // Test-local lock path — avoids stomping on a real lock in dumps/
@@ -64,20 +65,21 @@ describe('acquireLock', () => {
     lock.releaseLock();
   });
 
-  test('lock file contains pid, epoch, and action', () => {
+  test('lock file contains pid, startedAt, and action', () => {
     lock.acquireLock('my-action');
     const raw = fs.readFileSync(lockPath, 'utf8');
     const payload = JSON.parse(raw);
     assert.strictEqual(payload.pid, process.pid);
     assert.strictEqual(payload.action, 'my-action');
-    assert.ok(typeof payload.epoch === 'number', 'epoch should be a number');
-    assert.ok(payload.epoch > 0, 'epoch should be positive');
+    assert.ok(typeof payload.startedAt === 'number', 'startedAt should be a number');
+    assert.ok(payload.startedAt > 0, 'startedAt should be positive');
+    assert.ok(!('epoch' in payload), 'epoch field must not exist (renamed to startedAt)');
     lock.releaseLock();
   });
 
   test('throws LOCKED when lock is held by a live PID', () => {
     // Write a lock held by the current process (definitely alive)
-    writeLock({ pid: process.pid, epoch: Date.now(), action: 'other' });
+    writeLock({ pid: process.pid, startedAt: Date.now(), action: 'other' });
     assert.throws(
       () => lock.acquireLock('new-action'),
       (err) => {
@@ -97,8 +99,9 @@ describe('acquireLock', () => {
 
 describe('stale lock by age', () => {
   test('a lock older than 70 minutes is reclaimable (does not block acquire)', () => {
-    const staleEpoch = Date.now() - (71 * 60 * 1000); // 71 min ago
-    writeLock({ pid: process.pid, epoch: staleEpoch, action: 'old-action' });
+    // Use 71 min + 1 s to be safely past the threshold (no clock-race risk)
+    const staleStartedAt = Date.now() - (70 * 60 * 1000 + 1000);
+    writeLock({ pid: process.pid, startedAt: staleStartedAt, action: 'old-action' });
 
     // Must NOT throw — stale lock is reclaimed
     assert.doesNotThrow(() => lock.acquireLock('new-action'));
@@ -109,11 +112,12 @@ describe('stale lock by age', () => {
     lock.releaseLock();
   });
 
-  test('a lock exactly 70 minutes old is NOT stale (still blocks)', () => {
-    const borderEpoch = Date.now() - (70 * 60 * 1000); // exactly 70 min
-    writeLock({ pid: process.pid, epoch: borderEpoch, action: 'border' });
+  test('a lock well within the live window is NOT stale (still blocks)', () => {
+    // Use 69 min to be safely within the live window (no clock-race risk)
+    const liveStartedAt = Date.now() - (69 * 60 * 1000);
+    writeLock({ pid: process.pid, startedAt: liveStartedAt, action: 'border' });
 
-    // Should still be considered live (> 70 min threshold is strict)
+    // Should still be considered live (safely below the > 70 min threshold)
     assert.throws(
       () => lock.acquireLock('new-action'),
       (err) => {
@@ -130,15 +134,14 @@ describe('stale lock by age', () => {
 
 describe('stale lock by dead PID', () => {
   test('a lock with a non-running PID is reclaimable', () => {
-    // PID 999999 almost certainly does not exist on any system
-    const deadPid = 999999;
-    writeLock({ pid: deadPid, epoch: Date.now(), action: 'ghost' });
+    // Spawn a short-lived child and wait for it to exit so we have a
+    // genuinely-dead PID — no heuristics, no vacuous return.
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], {
+      encoding: 'utf8',
+    });
+    const deadPid = child.pid;
 
-    // Verify our assumption: process.kill(deadPid, 0) should throw
-    let pidAlive = false;
-    try { process.kill(deadPid, 0); pidAlive = true; } catch { /* expected */ }
-    // If 999999 is actually alive on this machine, skip the behavioral assertion
-    if (pidAlive) return;
+    writeLock({ pid: deadPid, startedAt: Date.now(), action: 'ghost' });
 
     assert.doesNotThrow(() => lock.acquireLock('new-action'));
     const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
@@ -166,7 +169,7 @@ describe('TOCTOU re-read guard', () => {
       if (!intercepted && filePath === lockPath) {
         intercepted = true;
         // Overwrite immediately so re-read sees foreign PID
-        originalWrite(lockPath, JSON.stringify({ pid: foreignPid, epoch: Date.now(), action: 'foreign' }), 'utf8');
+        originalWrite(lockPath, JSON.stringify({ pid: foreignPid, startedAt: Date.now(), action: 'foreign' }), 'utf8');
       }
     };
 
@@ -217,22 +220,23 @@ describe('isLocked', () => {
   });
 
   test('returns true when lock is held by a live PID within age limit', () => {
-    writeLock({ pid: process.pid, epoch: Date.now(), action: 'live' });
+    writeLock({ pid: process.pid, startedAt: Date.now(), action: 'live' });
     assert.strictEqual(lock.isLocked(), true);
   });
 
   test('returns false when lock is stale by age', () => {
-    writeLock({ pid: process.pid, epoch: Date.now() - 71 * 60 * 1000, action: 'old' });
+    writeLock({ pid: process.pid, startedAt: Date.now() - (70 * 60 * 1000 + 1000), action: 'old' });
     assert.strictEqual(lock.isLocked(), false);
   });
 
   test('returns false when lock PID is not running', () => {
-    const deadPid = 999999;
-    let pidAlive = false;
-    try { process.kill(deadPid, 0); pidAlive = true; } catch { /* expected */ }
-    if (pidAlive) return;
+    // Use a genuinely-dead PID from a completed child process — no vacuous return.
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], {
+      encoding: 'utf8',
+    });
+    const deadPid = child.pid;
 
-    writeLock({ pid: deadPid, epoch: Date.now(), action: 'dead' });
+    writeLock({ pid: deadPid, startedAt: Date.now(), action: 'dead' });
     assert.strictEqual(lock.isLocked(), false);
   });
 });
@@ -247,7 +251,7 @@ describe('readLock', () => {
   });
 
   test('returns the parsed lock payload when lock exists', () => {
-    const payload = { pid: process.pid, epoch: Date.now(), action: 'read-test' };
+    const payload = { pid: process.pid, startedAt: Date.now(), action: 'read-test' };
     writeLock(payload);
     const result = lock.readLock();
     assert.deepEqual(result, payload);
