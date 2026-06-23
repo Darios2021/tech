@@ -405,7 +405,8 @@ describe('saveSettings', () => {
   });
 
   test('merges partial config without clobbering unrelated keys', () => {
-    // Existing config has two keys; only one is updated.
+    // Existing config has two keys; only startHour is updated.
+    // Deep merge must preserve endHour from the existing config.
     writeConfig({
       window: { startHour: 15, endHour: 23 },
       schedule: { to: '2026-09-08' },
@@ -415,8 +416,10 @@ describe('saveSettings', () => {
 
     const saved = readConfig();
     // Updated key must reflect the new value
-    assert.deepEqual(saved.window, { startHour: 16 });
-    // Unrelated key must be preserved (not clobbered)
+    assert.strictEqual(saved.window.startHour, 16, 'startHour must be updated');
+    // Deep merge: endHour must be PRESERVED, not dropped (fix 5 — lossy shallow merge bug)
+    assert.strictEqual(saved.window.endHour, 23, 'endHour must be preserved by deep merge');
+    // Unrelated top-level key must be preserved (not clobbered)
     assert.deepEqual(saved.schedule, { to: '2026-09-08' });
   });
 
@@ -430,20 +433,110 @@ describe('saveSettings', () => {
     assert.deepEqual(saved.schedule, { to: '2026-12-31' }, 'new schedule key must be written');
   });
 
-  test('rejects unknown top-level config keys and does not write them', () => {
+  test('rejects unsupported top-level config keys and does not write them', () => {
     writeConfig({ window: { startHour: 15, endHour: 23 } });
 
     const result = controlCore.saveSettings({ unknownKey: 'bad' });
-    assert.strictEqual(result.ok, false, 'must return ok:false for unknown keys');
+    assert.strictEqual(result.ok, false, 'must return ok:false for unsupported keys');
+    assert.strictEqual(result.reason, 'unsupported-key', 'reason must be unsupported-key');
+    assert.strictEqual(result.key, 'unknownKey', 'key field must name the offending key');
 
-    // Config must not have been modified with the unknown key
+    // Config must not have been modified with the unsupported key
     const saved = readConfig();
-    assert.ok(!('unknownKey' in saved), 'unknown key must not be written to config');
+    assert.ok(!('unknownKey' in saved), 'unsupported key must not be written to config');
+  });
+
+  test('rejects dailyQuota (unsupported until generator is threaded)', () => {
+    const result = controlCore.saveSettings({ dailyQuota: { weekday: [3, 4] } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'unsupported-key');
+    assert.strictEqual(result.key, 'dailyQuota');
+  });
+
+  test('rejects grade (unsupported until generator is threaded)', () => {
+    const result = controlCore.saveSettings({ grade: { weights: { '8': 0.5, '9': 0.5, '10': 0 } } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'unsupported-key');
+    assert.strictEqual(result.key, 'grade');
   });
 
   test('rejects empty args (nothing to save)', () => {
     const result = controlCore.saveSettings({});
     assert.strictEqual(result.ok, false, 'must return ok:false for empty args');
+  });
+
+  // Fix 4 — value validation
+  test('rejects startHour out of range (negative)', () => {
+    const result = controlCore.saveSettings({ window: { startHour: -1, endHour: 20 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+    assert.ok(result.detail, 'detail must be set');
+    assert.ok(!fs.existsSync(lockPath), 'lock must not be acquired on validation failure');
+  });
+
+  test('rejects startHour out of range (>23)', () => {
+    const result = controlCore.saveSettings({ window: { startHour: 24, endHour: 25 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('rejects endHour out of range (>23)', () => {
+    const result = controlCore.saveSettings({ window: { startHour: 15, endHour: 24 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('rejects endHour not greater than startHour (equal)', () => {
+    const result = controlCore.saveSettings({ window: { startHour: 15, endHour: 15 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('rejects endHour not greater than startHour (less)', () => {
+    const result = controlCore.saveSettings({ window: { startHour: 20, endHour: 15 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('rejects non-integer startHour', () => {
+    const result = controlCore.saveSettings({ window: { startHour: 15.5, endHour: 22 } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('rejects schedule.to with invalid format', () => {
+    const result = controlCore.saveSettings({ schedule: { to: '09/08/2026' } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+    assert.ok(!fs.existsSync(lockPath), 'lock must not be acquired on validation failure');
+  });
+
+  test('rejects schedule.to with partial format', () => {
+    const result = controlCore.saveSettings({ schedule: { to: '2026-9-8' } });
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.reason, 'invalid-value');
+  });
+
+  test('accepts valid window and schedule.to', () => {
+    writeConfig({});
+    const result = controlCore.saveSettings({ window: { startHour: 16, endHour: 22 }, schedule: { to: '2026-12-31' } });
+    assert.strictEqual(result.ok, true, 'valid values must be accepted');
+  });
+
+  test('accepts window with only startHour (no endHour cross-validation when endHour absent)', () => {
+    // Only startHour provided — endHour is not being set so no cross-check applies
+    writeConfig({ window: { startHour: 15, endHour: 23 } });
+    const result = controlCore.saveSettings({ window: { startHour: 16 } });
+    // Validation only checks provided fields; missing endHour means no cross-check
+    assert.strictEqual(result.ok, true, 'partial window update (startHour only) must be accepted');
+  });
+
+  test('validation does not write config on rejection', () => {
+    writeConfig({ window: { startHour: 15, endHour: 23 } });
+    controlCore.saveSettings({ window: { startHour: 25, endHour: 30 } }); // invalid
+    const saved = readConfig();
+    // Config must be unchanged from what was written before
+    assert.deepEqual(saved.window, { startHour: 15, endHour: 23 });
   });
 
   test('acquires and releases the lock', () => {
@@ -487,11 +580,11 @@ describe('saveSettings', () => {
     assert.ok(typeof result.config === 'object', 'config field must be the merged config object');
   });
 
-  test('from-preservation: rebuild is invoked with existing plan from date (not today)', () => {
-    // This test verifies the from-preservation contract by checking the plan.json
-    // `from` field after a settings-triggered rebuild. In test env, build-plan
-    // spawns as a child and may write plan.json — we verify it uses the original from.
-    // If build-plan cannot run (no pending dump), rebuilt will be false and we skip.
+  test('from-preservation: rebuild preserves original from date (not today)', () => {
+    // DETERMINISTIC: saveSettings now passes --plan-out to build-plan.js, so the
+    // rebuild writes to planPath (tmpDir), not the real plan.json. The real dumps/
+    // directory has pending dumps, so build-plan will always succeed and rebuilt will
+    // be true. We unconditionally assert plan.from === originalFrom after the rebuild.
     const originalFrom = '2026-05-29';
     writePlan({
       seed: 20260528,
@@ -503,15 +596,15 @@ describe('saveSettings', () => {
     writeConfig({});
 
     const result = controlCore.saveSettings({ window: { startHour: 15, endHour: 23 } });
-    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.ok, true, 'saveSettings must return ok:true');
+    // The pending dumps/ dir always has files in this repo, so build-plan must succeed.
+    assert.strictEqual(result.rebuilt, true, 'rebuild must have run (pending dumps exist)');
 
-    // If rebuild happened, the plan.from must still be the original from date.
-    if (result.rebuilt) {
-      const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
-      assert.strictEqual(plan.from, originalFrom,
-        'rebuilt plan must preserve original from date, not today');
-    }
-    // If rebuild did not happen (no pending dump), the test passes trivially —
-    // the lock-and-config-write path was still exercised.
+    // Verify the rebuilt plan preserves the original from date — not today.
+    const rebuiltPlan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+    assert.strictEqual(rebuiltPlan.from, originalFrom,
+      `rebuilt plan.from must be ${originalFrom}, not today`);
+    assert.notStrictEqual(rebuiltPlan.from, TODAY,
+      'rebuilt plan.from must NOT be today (from-preservation violated)');
   });
 });

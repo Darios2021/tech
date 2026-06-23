@@ -21,7 +21,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const { decideTick, toLocalDateStr } = require('./scheduler-core');
-const { loadConfig } = require('./config');
+const { loadConfig, deepMerge } = require('./config');
 const { acquireLock, releaseLock, isLocked, readLock } = require('./lock');
 
 const REPO_ROOT = path.join(__dirname, '..');
@@ -130,7 +130,7 @@ function getStatus() {
   const lastHistory = (state.history || []).slice(-10);
   const lastResults = lastHistory;
 
-  return { paused, nextRun, progress, lastResults, locked, lockedBy, todayDone, todayQuota, lastHistory };
+  return { paused, nextRun, progress, lastResults, locked, lockedBy, todayDone, todayQuota, lastHistory, config: cfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -268,10 +268,21 @@ function scanPending() {
 // ---------------------------------------------------------------------------
 
 /**
- * Known top-level keys in config.json. Any key not in this set is rejected.
- * Matches the schema in src/config.js DEFAULTS.
+ * Keys accepted by saveSettings. Only keys that ACTUALLY change runtime behavior
+ * are accepted — no silent no-ops.
+ *
+ * Accepted:
+ *   window    — startHour/endHour are read by decideTick via loadConfig()
+ *   schedule  — schedule.to is passed as --to to build-plan on rebuild
+ *
+ * Intentionally excluded (reserved for a future phase when cfg is threaded into
+ * the deterministic plan generator's dailyQuota() / pickGrade() functions):
+ *   dailyQuota — currently hardcoded in scheduler-core.js dailyQuota()
+ *   grade      — currently hardcoded in scheduler-core.js pickGrade()
+ * Passing these keys would write them to config.json but nothing would read them,
+ * creating a false impression that the setting took effect.
  */
-const KNOWN_CONFIG_KEYS = new Set(['window', 'dailyQuota', 'grade', 'schedule']);
+const KNOWN_CONFIG_KEYS = new Set(['window', 'schedule']);
 
 /**
  * Validate and persist a partial config update, then rebuild the study plan
@@ -290,9 +301,34 @@ function saveSettings(partialConfig) {
   if (keys.length === 0) {
     return { ok: false, reason: 'empty-args', rebuilt: false };
   }
-  const unknownKeys = keys.filter(k => !KNOWN_CONFIG_KEYS.has(k));
-  if (unknownKeys.length > 0) {
-    return { ok: false, reason: 'unknown-keys', unknownKeys, rebuilt: false };
+  const unsupportedKeys = keys.filter(k => !KNOWN_CONFIG_KEYS.has(k));
+  if (unsupportedKeys.length > 0) {
+    // Return the first unsupported key in the spec-mandated shape.
+    // dailyQuota/grade are intentionally unsupported until the deterministic
+    // generator is threaded with cfg; any other unrecognised key is also rejected.
+    return { ok: false, reason: 'unsupported-key', key: unsupportedKeys[0], rebuilt: false };
+  }
+
+  // Validate values before acquiring the lock or writing anything.
+  if (partialConfig.window !== undefined) {
+    const w = partialConfig.window;
+    const sh = w && w.startHour;
+    const eh = w && w.endHour;
+    if (sh !== undefined && (!Number.isInteger(sh) || sh < 0 || sh > 23)) {
+      return { ok: false, reason: 'invalid-value', detail: 'window.startHour must be an integer in [0,23]', rebuilt: false };
+    }
+    if (eh !== undefined && (!Number.isInteger(eh) || eh < 0 || eh > 23)) {
+      return { ok: false, reason: 'invalid-value', detail: 'window.endHour must be an integer in [0,23]', rebuilt: false };
+    }
+    if (sh !== undefined && eh !== undefined && eh <= sh) {
+      return { ok: false, reason: 'invalid-value', detail: 'window.endHour must be greater than window.startHour', rebuilt: false };
+    }
+  }
+  if (partialConfig.schedule !== undefined) {
+    const s = partialConfig.schedule;
+    if (s && s.to !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(s.to)) {
+      return { ok: false, reason: 'invalid-value', detail: 'schedule.to must match YYYY-MM-DD', rebuilt: false };
+    }
   }
 
   acquireLock('settings');
@@ -306,9 +342,10 @@ function saveSettings(partialConfig) {
       }
     } catch { /* missing or invalid — start from empty */ }
 
-    // Shallow merge: top-level keys from partialConfig replace their counterparts
-    // in existing, but other keys are preserved (not clobbered).
-    const merged = Object.assign({}, existing, partialConfig);
+    // Deep merge: partialConfig nested keys are merged into existing, not replaced.
+    // e.g. {window:{startHour:16}} keeps existing window.endHour instead of dropping it.
+    // Uses deepMerge from config.js (the same function that merges config over defaults).
+    const merged = deepMerge(existing, partialConfig);
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
 
     // Rebuild plan with from-preservation.
@@ -319,13 +356,14 @@ function saveSettings(partialConfig) {
     if (plan && plan.from) {
       const fromArg = plan.from;
       const seedArg = plan.seed !== undefined ? String(plan.seed) : '20260528';
-      const planPathArg = PLAN_PATH;
+      // schedule.to comes from the just-written merged config; fall back to the
+      // existing plan's `to` so a window-only update does not accidentally drop the end date.
+      const toArg = (merged.schedule && merged.schedule.to) || plan.to || '2026-09-08';
 
-      // Invoke build-plan.js as a child process (mirrors runTema/scanPending pattern).
-      // Pass --plan-out to redirect plan.json to the PLAN_PATH override (for tests).
-      // build-plan.js defaults to writing REPO_ROOT/plan.json, so in tests we must
-      // override it via PLAN_PATH_OVERRIDE env (already set before control-core loaded).
-      const cmd = `node "${path.join(REPO_ROOT, 'scripts', 'build-plan.js')}" --from "${fromArg}" --seed "${seedArg}"`;
+      // Pass --plan-out so the child writes to the PLAN_PATH override (for test isolation)
+      // instead of defaulting to REPO_ROOT/plan.json. This prevents test rebuilds from
+      // corrupting the real plan.json.
+      const cmd = `node "${path.join(REPO_ROOT, 'scripts', 'build-plan.js')}" --from "${fromArg}" --seed "${seedArg}" --to "${toArg}" --plan-out "${PLAN_PATH}"`;
       const buildEnv = Object.assign({}, process.env);
       const res = spawnSync(cmd, {
         cwd: REPO_ROOT,

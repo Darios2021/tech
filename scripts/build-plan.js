@@ -22,6 +22,7 @@ const seedArg = getArg('--seed');
 const fromArg = getArg('--from');
 const toArg = getArg('--to');
 const pendingArg = getArg('--pending');
+const planOutArg = getArg('--plan-out');
 
 const seed = seedArg !== undefined ? parseInt(seedArg, 10) : 20260528;
 // Default the start to TODAY — a stale hardcoded start silently wastes capacity
@@ -84,7 +85,9 @@ const plan = buildPlan({ pending, seed, from, to });
 // Write plan.json
 // ---------------------------------------------------------------------------
 
-const planPath = path.join(__dirname, '..', 'plan.json');
+const planPath = planOutArg
+  ? path.resolve(planOutArg)
+  : path.join(__dirname, '..', 'plan.json');
 fs.writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8');
 
 // ---------------------------------------------------------------------------
@@ -116,4 +119,4 @@ if (plan.unscheduled.length > 0) {
   console.log(`   No-asignados:  0 ✅ (todos los pendientes entran)`);
 }
 
-console.log(`\n✅ plan.json escrito en ${planPath}`);
+console.log(`\nplan written to ${planPath}`);
