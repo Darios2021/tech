@@ -1,0 +1,301 @@
+'use strict';
+
+/**
+ * Tests for src/panel.js
+ *
+ * Strategy: panel.js exports a handleRequest(req, res, controlCore) function
+ * so we can unit-test routing logic with fake req/res objects without binding
+ * to a real port. Additionally, a small set of integration tests spin up the
+ * real HTTP server on an ephemeral port (port 0) and use Node's built-in fetch.
+ */
+
+const { test, describe, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+
+// ---------------------------------------------------------------------------
+// Minimal fake req/res helpers for unit tests
+// ---------------------------------------------------------------------------
+
+function fakeReq(method, url, body = null) {
+  const { EventEmitter } = require('events');
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = { 'content-type': 'application/json' };
+  // Simulate body streaming
+  process.nextTick(() => {
+    if (body !== null) {
+      req.emit('data', typeof body === 'string' ? body : JSON.stringify(body));
+    }
+    req.emit('end');
+  });
+  return req;
+}
+
+function fakeRes() {
+  const res = {
+    statusCode: 200,
+    headers: {},
+    body: '',
+    writeHead(code, hdrs) {
+      this.statusCode = code;
+      Object.assign(this.headers, hdrs || {});
+    },
+    end(data) {
+      this.body += (data || '');
+    },
+    setHeader(k, v) {
+      this.headers[k] = v;
+    },
+  };
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Fake control-core (avoids file I/O in unit tests)
+// ---------------------------------------------------------------------------
+
+function makeCore(overrides = {}) {
+  return {
+    getStatus: overrides.getStatus || (() => ({
+      paused: false,
+      nextRun: null,
+      progress: { done: 0, total: 10 },
+      lastResults: [],
+      locked: false,
+    })),
+    toggleScheduler: overrides.toggleScheduler || ((on) => ({ paused: !on })),
+    runTema: overrides.runTema || (() => ({ ok: true })),
+    scanPending: overrides.scanPending || (() => ({ ok: true })),
+    hacerPendientes: overrides.hacerPendientes || (() => ({ error: 'not_implemented', reason: 'pending_recon' })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Load the module under test
+// ---------------------------------------------------------------------------
+let handleRequest;
+before(() => {
+  ({ handleRequest } = require('../src/panel'));
+});
+
+// ---------------------------------------------------------------------------
+// Unit tests — handleRequest routing
+// ---------------------------------------------------------------------------
+describe('handleRequest — GET /status', () => {
+  test('returns 200 with JSON body containing all 5 spec fields', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/status');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    const body = JSON.parse(res.body);
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'paused'), 'paused field missing');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'nextRun'), 'nextRun field missing');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'progress'), 'progress field missing');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'lastResults'), 'lastResults field missing');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'locked'), 'locked field missing');
+  });
+
+  test('content-type is application/json', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/status');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    const ct = res.headers['Content-Type'] || res.headers['content-type'] || '';
+    assert.ok(ct.includes('application/json'), `expected application/json, got: ${ct}`);
+  });
+});
+
+describe('handleRequest — GET /', () => {
+  test('returns 200 with text/html content-type', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    const ct = res.headers['Content-Type'] || res.headers['content-type'] || '';
+    assert.ok(ct.includes('text/html'), `expected text/html, got: ${ct}`);
+  });
+
+  test('body contains <!DOCTYPE html>', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.ok(res.body.includes('<!DOCTYPE html>'), 'dashboard must start with DOCTYPE');
+  });
+});
+
+describe('handleRequest — POST /action unknown action', () => {
+  test('returns 400 with error:unknown_action for an unrecognized action', async () => {
+    const core = makeCore();
+    const req = fakeReq('POST', '/action', { action: 'nonexistent', args: {} });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 400);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'unknown_action');
+  });
+});
+
+describe('handleRequest — POST /action with bad JSON', () => {
+  test('returns 400 when body is not valid JSON', async () => {
+    const { EventEmitter } = require('events');
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.url = '/action';
+    req.headers = { 'content-type': 'application/json' };
+    process.nextTick(() => {
+      req.emit('data', 'not-json{{{');
+      req.emit('end');
+    });
+    const res = fakeRes();
+    await handleRequest(req, res, makeCore());
+
+    assert.strictEqual(res.statusCode, 400);
+  });
+});
+
+describe('handleRequest — POST /action toggle-scheduler', () => {
+  test('calls toggleScheduler and returns its result', async () => {
+    let called = false;
+    const core = makeCore({
+      toggleScheduler: (on) => { called = true; return { paused: !on }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'toggle-scheduler', args: { on: false } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    assert.ok(called, 'toggleScheduler must have been called');
+    const body = JSON.parse(res.body);
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'paused'), 'result must have paused field');
+  });
+});
+
+describe('handleRequest — POST /action LOCKED returns 409', () => {
+  test('returns 409 with error:locked when core throws LOCKED', async () => {
+    const lockedBy = { pid: 12345, startedAt: Date.now(), action: 'run-tema' };
+    const core = makeCore({
+      runTema: () => {
+        const err = new Error('locked');
+        err.code = 'LOCKED';
+        err.lockedBy = lockedBy;
+        throw err;
+      },
+    });
+    const req = fakeReq('POST', '/action', {
+      action: 'run-tema',
+      args: { module: 1, topic: 2, grade: 9 },
+    });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 409);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'locked');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'lockedBy'), 'lockedBy must be in 409 body');
+  });
+});
+
+describe('handleRequest — POST /action scan-pending', () => {
+  test('calls scanPending and returns result with 200', async () => {
+    let called = false;
+    const core = makeCore({
+      scanPending: () => { called = true; return { ok: true, found: 3 }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'scan-pending', args: {} });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    assert.ok(called, 'scanPending must have been called');
+  });
+});
+
+describe('handleRequest — POST /action hacer-pendientes', () => {
+  test('calls hacerPendientes and returns its stub result', async () => {
+    let called = false;
+    const core = makeCore({
+      hacerPendientes: () => { called = true; return { error: 'not_implemented', reason: 'pending_recon' }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'hacer-pendientes', args: {} });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.ok(called, 'hacerPendientes must have been called');
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'not_implemented');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Integration test — real HTTP server on ephemeral port
+// ---------------------------------------------------------------------------
+describe('panel HTTP server — real port integration', () => {
+  let server;
+  let baseUrl;
+
+  before(async () => {
+    // createServer is exported so we can inject a fake core and a random port
+    const { createServer } = require('../src/panel');
+    const core = makeCore();
+    server = createServer(core);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    baseUrl = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    await new Promise((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  });
+
+  test('GET /status returns HTTP 200 and JSON with 5 fields', async () => {
+    const r = await fetch(`${baseUrl}/status`);
+    assert.strictEqual(r.status, 200);
+    const body = await r.json();
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'paused'));
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'nextRun'));
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'progress'));
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'lastResults'));
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'locked'));
+  });
+
+  test('GET / returns HTTP 200 and HTML', async () => {
+    const r = await fetch(`${baseUrl}/`);
+    assert.strictEqual(r.status, 200);
+    const text = await r.text();
+    assert.ok(text.includes('<!DOCTYPE html>'));
+  });
+
+  test('POST /action with unknown action returns 400', async () => {
+    const r = await fetch(`${baseUrl}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'does-not-exist', args: {} }),
+    });
+    assert.strictEqual(r.status, 400);
+    const body = await r.json();
+    assert.strictEqual(body.error, 'unknown_action');
+  });
+
+  test('POST /action toggle-scheduler returns 200', async () => {
+    const r = await fetch(`${baseUrl}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'toggle-scheduler', args: { on: true } }),
+    });
+    assert.strictEqual(r.status, 200);
+    const body = await r.json();
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'paused'));
+  });
+});
