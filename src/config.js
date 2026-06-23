@@ -101,4 +101,4 @@ function loadConfig() {
   return deepMerge(DEFAULTS, overrides);
 }
 
-module.exports = { loadConfig };
+module.exports = { loadConfig, deepMerge };
