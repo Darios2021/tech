@@ -14,6 +14,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { decideTick, recordResult } = require('../src/scheduler-core');
 const { telegramHealthcheck, telegramSend, formatRescueMessage } = require('../src/notify');
+const { isLocked, acquireLock, releaseLock } = require('../src/lock');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const PLAN_PATH = path.join(REPO_ROOT, 'plan.json');
@@ -198,32 +199,47 @@ async function notifyRescue(code, reason, remainingSec) {
     return;
   }
 
-  // Resolve the live unlocked exam (one scan, only now that we've decided to run).
-  const examCode = resolveUnlockedExam();
-  if (!examCode) {
-    log('🛑 No hay examen desbloqueado (campus caído o todo al día). Reintento en el próximo tick.');
+  // Concurrency guard: if a manual panel action (run-tema / scan) is holding the lock,
+  // skip this tick rather than open a second campus session (the campus boots the second
+  // session). The lock is released by the action in its finally block; the next tick will
+  // retry normally.
+  if (isLocked()) {
+    log('ocupado por acción manual, salteo este tick');
     return;
   }
-  log(`examen desbloqueado: ${examCode} (nota objetivo ${grade})`);
 
-  // Real run. Stamp the attempt time BEFORE the (up-to-55-min) run so a run that
-  // crosses midnight is still attributed to the day it started on.
-  const at = new Date().toISOString();
-  const run = runExamHeadless(examCode, grade);
-  const result = loadDoResult(examCode);
+  // Acquire the lock before any campus-touching work so panel actions see us as active.
+  acquireLock('tick');
+  try {
+    // Resolve the live unlocked exam (one scan, only now that we've decided to run).
+    const examCode = resolveUnlockedExam();
+    if (!examCode) {
+      log('🛑 No hay examen desbloqueado (campus caído o todo al día). Reintento en el próximo tick.');
+      return;
+    }
+    log(`examen desbloqueado: ${examCode} (nota objetivo ${grade})`);
 
-  if (result && result.submitted === true) {
-    state = recordResult(state, { examCode, grade, result: 'ok', at });
+    // Real run. Stamp the attempt time BEFORE the (up-to-55-min) run so a run that
+    // crosses midnight is still attributed to the day it started on.
+    const at = new Date().toISOString();
+    const run = runExamHeadless(examCode, grade);
+    const result = loadDoResult(examCode);
+
+    if (result && result.submitted === true) {
+      state = recordResult(state, { examCode, grade, result: 'ok', at });
+      saveState(state);
+      log(`✅ ${examCode} ENTREGADO. Estado actualizado.`);
+      return;
+    }
+
+    // Anything else is a failure → keep it out of submitted (retryable), backoff, rescue.
+    const reason = (result && result.aborted) || (run.ok ? 'no-result' : `claude-failed:${run.reason || run.status}`);
+    const remaining = result && result.remaining != null ? result.remaining : null;
+    state = recordResult(state, { examCode, grade, result: reason, at });
     saveState(state);
-    log(`✅ ${examCode} ENTREGADO. Estado actualizado.`);
-    return;
+    log(`⚠️ ${examCode} NO entregado (${reason}). Backoff agendado. Mando rescate por Telegram.`);
+    await notifyRescue(examCode, reason, remaining);
+  } finally {
+    releaseLock();
   }
-
-  // Anything else is a failure → keep it out of submitted (retryable), backoff, rescue.
-  const reason = (result && result.aborted) || (run.ok ? 'no-result' : `claude-failed:${run.reason || run.status}`);
-  const remaining = result && result.remaining != null ? result.remaining : null;
-  state = recordResult(state, { examCode, grade, result: reason, at });
-  saveState(state);
-  log(`⚠️ ${examCode} NO entregado (${reason}). Backoff agendado. Mando rescate por Telegram.`);
-  await notifyRescue(examCode, reason, remaining);
 })();
