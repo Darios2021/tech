@@ -215,6 +215,7 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
 
 document.getElementById('btn-hacer').addEventListener('click', async () => {
   const maxN = parseInt(document.getElementById('inp-maxn').value, 10) || 25;
+  if (!confirm('Open up to ' + maxN + ' pending resources? This can take up to 30 minutes.')) return;
   await post('hacer-pendientes', { maxN });
   await refresh();
 });

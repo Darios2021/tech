@@ -405,12 +405,17 @@ const PENDIENTES_RESULT_PATH = process.env.PENDIENTES_RESULT_PATH_OVERRIDE
  * @throws {Error} code='LOCKED' when the lock is held by a live process
  */
 function hacerPendientes({ maxN = 25 } = {}) {
+  // Clamp maxN to a safe integer in [0, 500] — prevents shell injection
+  // when the value comes from an untrusted HTTP request body.
+  const safeMaxN = Math.max(0, Math.min(500, Number.isFinite(parseInt(maxN, 10)) ? parseInt(maxN, 10) : 25));
+
   acquireLock('hacer-pendientes');
   try {
-    const cmd = `node src/navigator.js do-pendientes ${maxN}`;
-    const res = spawnSync(cmd, {
+    // Spawn WITHOUT shell:true so the argument is passed directly to the child
+    // process, never interpreted by a shell. This eliminates the injection vector.
+    const res = spawnSync(process.execPath, ['src/navigator.js', 'do-pendientes', String(safeMaxN)], {
       cwd: REPO_ROOT,
-      shell: true,
+      shell: false,
       encoding: 'utf8',
       timeout: 30 * 60 * 1000, // 30-minute ceiling (833 resources * ~1.5s each)
     });

@@ -191,4 +191,44 @@ describe('extractPendingResources', () => {
     assert.strictEqual(result[0].idLeccion, '2');
     assert.strictEqual(result[1].idLeccion, '4');
   });
+
+  // Fix 5 — exam-exclusion exercises Layer 2 (isExamHref), not just Layer 1 (whitelist).
+  // A URL that passes the FALTemarioNavRequest whitelist (Layer 1) but contains an
+  // exam keyword (e.g. Request=Confirmar) must still be excluded by isExamHref (Layer 2).
+  // This proves the two-layer guard works end-to-end.
+  test('excludes FALTemarioNavRequest href containing exam keyword (Layer 2 guard)', () => {
+    // This href passes the FALTemarioNavRequest whitelist check in the regex
+    // but contains "Confirmar" — an exam keyword blocked by isExamHref.
+    const examNavHref = 'https://www.techtitute.com/campus-in/FALTemarioNavRequest.aspx?Request=Confirmar&IDModulo=1&IDLeccion=2&modo=1';
+    const safeNavHref = 'https://www.techtitute.com/campus-in/FALTemarioNavRequest.aspx?Request=choice&IDModulo=1&IDLeccion=3&modo=1';
+
+    const html = `<html><body><ul>
+      <li id="L2" class="temario-item">
+        <a href="${examNavHref}">Confirmar examen</a>
+      </li>
+      <li id="L3" class="temario-item">
+        <a href="${safeNavHref}">Video normal</a>
+      </li>
+    </ul></body></html>`;
+
+    const result = extractPendingResources(html);
+    // The exam-keyword NavRequest href must be excluded (Layer 2: isExamHref)
+    assert.strictEqual(result.length, 1, 'exam-keyword NavRequest href must be excluded by isExamHref (Layer 2)');
+    assert.strictEqual(result[0].idLeccion, '3', 'only the safe resource must be returned');
+  });
+
+  // Fix 3 — HTML entity decoding: &amp;amp; in href must not silently drop IDLeccion/IDModulo.
+  test('decodes &amp;amp; entities in href before param extraction', () => {
+    // The HTML attribute value contains &amp;amp; — doubly encoded — as a server sometimes
+    // emits. URLSearchParams would receive wrong keys without decoding.
+    const html = `<html><body><ul>
+      <li id="L99" class="temario-item">
+        <a href="https://www.techtitute.com/campus-in/FALTemarioNavRequest.aspx?Request=choice&amp;amp;IDModulo=5&amp;amp;IDLeccion=99&amp;amp;modo=1">Encoded resource</a>
+      </li>
+    </ul></body></html>`;
+    const result = extractPendingResources(html);
+    assert.strictEqual(result.length, 1, 'double-encoded href must still yield a resource (not silently dropped)');
+    assert.strictEqual(result[0].idLeccion, '99', 'IDLeccion must be correctly extracted after decoding');
+    assert.strictEqual(result[0].idModulo, '5',  'IDModulo must be correctly extracted after decoding');
+  });
 });

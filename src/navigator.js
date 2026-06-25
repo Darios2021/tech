@@ -1809,7 +1809,10 @@ const { extractPendingResources, isExamHref } = require('./navigator-helpers');
  * @param {string|number} [maxNArg=25] - Maximum resources to open (CLI arg)
  */
 async function cmdDoPendientes(maxNArg) {
-  const maxN = Math.max(0, parseInt(maxNArg, 10) || 25);
+  // Fix: `parseInt(...) || 25` turns 0 into 25 (0 is falsy).
+  // Correct: treat NaN as the default, but honour explicit 0 (valid no-op).
+  const _parsed = parseInt(maxNArg, 10);
+  const maxN = Math.max(0, Number.isNaN(_parsed) ? 25 : _parsed);
 
   return withBrowser(async ({ page }) => {
     // Establish campus session and navigate to the full expanded temario

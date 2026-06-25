@@ -80,10 +80,17 @@ function extractPendingResources(html) {
     const aMatch = aRe.exec(liContent);
     if (!aMatch) continue;
 
-    const href = aMatch[1];
+    // Decode HTML entities that browsers normalise but regex captures verbatim.
+    // A double-encoded ampersand (&amp;amp; → &amp; → &) causes URLSearchParams
+    // to receive wrong keys, silently dropping IDLeccion/IDModulo and returning [].
+    // We also handle the numeric form &#38; for completeness.
+    const href = aMatch[1]
+      .replace(/&amp;amp;/gi, '&amp;')
+      .replace(/&#38;/gi, '&amp;')
+      .replace(/&amp;/gi, '&');
     const rawLabel = aMatch[2].replace(/<[^>]+>/g, '').trim(); // strip inner tags
 
-    // 2. Safety: skip exam hrefs
+    // 2. Safety: skip exam hrefs (applied to decoded href)
     if (isExamHref(href)) continue;
 
     // 3. Must NOT have a completed.png image (means it's already done)
