@@ -222,18 +222,52 @@ describe('handleRequest — POST /action scan-pending', () => {
 });
 
 describe('handleRequest — POST /action hacer-pendientes', () => {
-  test('calls hacerPendientes and returns its stub result', async () => {
+  test('calls hacerPendientes and returns 200 with its result', async () => {
     let called = false;
     const core = makeCore({
-      hacerPendientes: () => { called = true; return { error: 'not_implemented', reason: 'pending_recon' }; },
+      hacerPendientes: () => { called = true; return { ok: true, opened: 5, scannedPending: 10, errors: [], at: '2026-06-25T00:00:00.000Z' }; },
     });
     const req = fakeReq('POST', '/action', { action: 'hacer-pendientes', args: {} });
     const res = fakeRes();
     await handleRequest(req, res, core);
 
     assert.ok(called, 'hacerPendientes must have been called');
+    assert.strictEqual(res.statusCode, 200);
     const body = JSON.parse(res.body);
-    assert.strictEqual(body.error, 'not_implemented');
+    assert.ok(Object.prototype.hasOwnProperty.call(body, 'ok'), 'result must have ok field');
+  });
+
+  test('passes maxN from args to hacerPendientes', async () => {
+    let receivedArgs;
+    const core = makeCore({
+      hacerPendientes: (args) => { receivedArgs = args; return { ok: true, opened: 0, scannedPending: 0, errors: [], at: new Date().toISOString() }; },
+    });
+    const req = fakeReq('POST', '/action', { action: 'hacer-pendientes', args: { maxN: 50 } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 200);
+    assert.ok(receivedArgs !== undefined, 'args must be passed to hacerPendientes');
+    assert.strictEqual(receivedArgs.maxN, 50, 'maxN must be forwarded from args');
+  });
+
+  test('returns 409 when hacerPendientes throws LOCKED', async () => {
+    const lockedBy = { pid: 12345, startedAt: Date.now(), action: 'hacer-pendientes' };
+    const core = makeCore({
+      hacerPendientes: () => {
+        const err = new Error('locked');
+        err.code = 'LOCKED';
+        err.lockedBy = lockedBy;
+        throw err;
+      },
+    });
+    const req = fakeReq('POST', '/action', { action: 'hacer-pendientes', args: { maxN: 5 } });
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    assert.strictEqual(res.statusCode, 409);
+    const body = JSON.parse(res.body);
+    assert.strictEqual(body.error, 'locked');
   });
 });
 
@@ -318,6 +352,26 @@ describe('DASHBOARD_HTML — settings form', () => {
     assert.ok(html.includes('inp-to'),    'must have end-date input (id inp-to)');
     assert.ok(html.includes('btn-save-settings'), 'must have Save settings button');
     assert.ok(html.includes('post(\'settings\''), 'Save button must call post(settings)');
+  });
+});
+
+describe('DASHBOARD_HTML — hacer-pendientes button enabled (Phase 2)', () => {
+  test('dashboard btn-hacer is enabled (no disabled attribute)', async () => {
+    const core = makeCore();
+    const req = fakeReq('GET', '/');
+    const res = fakeRes();
+    await handleRequest(req, res, core);
+
+    const html = res.body;
+    assert.ok(html.includes('btn-hacer'), 'must have hacer-pendientes button (id btn-hacer)');
+    // The button must NOT have the disabled attribute
+    // Find the btn-hacer element and verify it is not disabled
+    const btnMatch = html.match(/id="btn-hacer"[^>]*/);
+    if (btnMatch) {
+      assert.ok(!btnMatch[0].includes('disabled'), 'btn-hacer must not have disabled attribute');
+    }
+    assert.ok(html.includes('inp-maxn'), 'must have maxN input (id inp-maxn)');
+    assert.ok(html.includes('hacer-pendientes'), 'must call hacer-pendientes action');
   });
 });
 

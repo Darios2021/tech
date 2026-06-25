@@ -89,7 +89,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <div class="section">
   <h2>Actions</h2>
   <button id="btn-scan">Scan pending</button>
-  <button id="btn-hacer" disabled title="Phase 2 — blocked on campus recon">Hacer pendientes (Phase 2)</button>
+  Max resources:
+  <input id="inp-maxn" type="number" min="1" max="500" value="25" style="width:5em">
+  <button id="btn-hacer">Hacer pendientes</button>
 </div>
 
 <div class="section">
@@ -208,6 +210,12 @@ document.getElementById('btn-run').addEventListener('click', async () => {
 
 document.getElementById('btn-scan').addEventListener('click', async () => {
   await post('scan-pending', {});
+  await refresh();
+});
+
+document.getElementById('btn-hacer').addEventListener('click', async () => {
+  const maxN = parseInt(document.getElementById('inp-maxn').value, 10) || 25;
+  await post('hacer-pendientes', { maxN });
   await refresh();
 });
 
@@ -348,7 +356,7 @@ async function handleRequest(req, res, core) {
           result = await Promise.resolve(core.saveSettings(args));
           break;
         case 'hacer-pendientes':
-          result = core.hacerPendientes();
+          result = await Promise.resolve(core.hacerPendientes(args));
           break;
         default:
           res.writeHead(400, { 'Content-Type': 'application/json' });
