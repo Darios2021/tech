@@ -1815,9 +1815,18 @@ async function cmdDoPendientes(maxNArg) {
   const maxN = Math.max(0, Number.isNaN(_parsed) ? 25 : _parsed);
 
   return withBrowser(async ({ page }) => {
-    // Establish campus session and navigate to the full expanded temario
+    // Establish campus session (FALConvocatorias -> course -> temario).
     await gotoTemario(page);
-    await clickExpandirTodo(page);
+    // The "Expandir todo" control is an <a href="FALTemario.aspx?Accion=expandirtodo">
+    // that triggers a FULL navigation, so clicking it races with page.content()
+    // ("page is navigating"). Navigate to the expanded URL directly instead — it is
+    // deterministic and renders every resource <li> before we parse. Without this the
+    // temario stays collapsed (0 FALTemarioNavRequest links) and we'd scan 0 pending.
+    // The expanded temario is heavy (~3.5MB, ~1983 resources) and the campus can be
+    // slow, so allow a generous navigation timeout (the 30s default is not enough).
+    await page.goto(`${BASE_URL}/campus-in/FALTemario.aspx?Accion=expandirtodo`, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(2000);
 
     // Grab the full HTML of the temario page for pure parsing
     const html = await page.content();
@@ -1836,38 +1845,55 @@ async function cmdDoPendientes(maxNArg) {
     const skipped = scannedPending - toOpen.length;
     console.log(`📂 Will open: ${toOpen.length} (maxN=${maxN}, skipped=${skipped})`);
 
-    let opened = 0;
+    let attempted = 0;
     const errors = [];
 
     for (const resource of toOpen) {
-      try {
-        // Ensure the href is absolute
-        const absoluteHref = resource.href.startsWith('http')
-          ? resource.href
-          : `${BASE_URL}${resource.href.startsWith('/') ? '' : '/'}${resource.href}`;
+      // Resolve the (relative) href against the temario page URL, which lives under
+      // /campus-in/. Prepending BASE_URL alone drops the /campus-in/ segment and the
+      // request 404s (ERR_HTTP_RESPONSE_CODE_FAILURE). new URL() resolves it correctly.
+      const absoluteHref = new URL(resource.href, page.url()).toString();
 
-        // Safety double-check before opening (belt-and-suspenders)
-        if (!/FALTemarioNavRequest\.aspx/i.test(absoluteHref) || isExamHref(absoluteHref)) {
-          console.log(`   ⛔ SKIP (exam/unsafe): ${absoluteHref}`);
-          errors.push({ href: absoluteHref, reason: 'exam-or-unsafe' });
-          continue;
-        }
-
-        console.log(`   🌐 Opening M${resource.idModulo} L${resource.idLeccion}: ${resource.label}`);
-        await page.goto(absoluteHref, { waitUntil: 'domcontentloaded' });
-        // Throttle: ~1500ms between requests to avoid hammering the server
-        await page.waitForTimeout(1500);
-        opened++;
-        console.log(`   ✅ Done (${opened}/${toOpen.length})`);
-      } catch (e) {
-        console.log(`   ⚠️ Error opening L${resource.idLeccion}: ${e.message}`);
-        errors.push({ idLeccion: resource.idLeccion, idModulo: resource.idModulo, reason: e.message });
+      // Safety double-check before opening (belt-and-suspenders)
+      if (!/FALTemarioNavRequest\.aspx/i.test(absoluteHref) || isExamHref(absoluteHref)) {
+        console.log(`   ⛔ SKIP (exam/unsafe): ${absoluteHref}`);
+        errors.push({ href: absoluteHref, reason: 'exam-or-unsafe' });
+        continue;
       }
+
+      console.log(`   🌐 Opening M${resource.idModulo} L${resource.idLeccion}: ${resource.label}`);
+      // The resource is a heavy SCORM frameset that often never settles, and a slow
+      // campus can even time out 'commit'. Per recon, the FALTemarioNavRequest handler
+      // registers the visit server-side on the REQUEST itself — so a load/commit timeout
+      // is NOT fatal (the request was still sent). We confirm what actually registered
+      // with a re-scan below, so we never over-report here.
+      try {
+        await page.goto(absoluteHref, { waitUntil: 'commit', timeout: 20000 });
+      } catch (e) {
+        console.log(`   ⏳ goto no asentó (campus lento); request enviado igual`);
+      }
+      attempted++;
+      // Throttle: ~1500ms between requests to avoid hammering the server
+      await page.waitForTimeout(1500);
+    }
+
+    // Confirm what ACTUALLY got marked completed: re-scan the expanded temario and diff.
+    // A request that never reached the server won't have registered, so the honest
+    // "opened" count is (attempted resources that are no longer pending).
+    let opened = 0;
+    if (attempted > 0) {
+      await page.goto(`${BASE_URL}/campus-in/FALTemario.aspx?Accion=expandirtodo`, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+      await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(2000);
+      const stillPending = new Set(extractPendingResources(await page.content()).map(r => String(r.idLeccion)));
+      opened = toOpen.filter(r => !stillPending.has(String(r.idLeccion))).length;
+      console.log(`   ✅ Confirmados completados (re-scan): ${opened}/${attempted}`);
     }
 
     const result = {
       ok: true,
       scannedPending,
+      attempted,
       opened,
       skipped,
       errors,
