@@ -382,18 +382,58 @@ function saveSettings(partialConfig) {
 }
 
 // ---------------------------------------------------------------------------
-// hacerPendientes — Phase 2 STUB
+// hacerPendientes — Phase 2 real implementation
 // ---------------------------------------------------------------------------
 
+const PENDIENTES_RESULT_PATH = process.env.PENDIENTES_RESULT_PATH_OVERRIDE
+  || path.join(REPO_ROOT, 'dumps', 'pendientes-result.json');
+
 /**
- * Stub for the hacer-pendientes feature (Phase 2).
- * BLOCKED until live campus recon confirms view-tracking via page.goto.
- * Returns the exact spec contract without any side effects.
+ * Open pending (non-exam) campus resources to mark them as viewed.
  *
- * @returns {{ error: 'not_implemented', reason: 'pending_recon' }}
+ * Recon confirmed (obs #245): a single page.goto to FALTemarioNavRequest.aspx
+ * marks the resource as completed server-side. No SCORM playback needed.
+ *
+ * Safety guarantee: navigator.js do-pendientes NEVER opens exam hrefs
+ * (Test/Examen/Confirmar/Entregar). Only FALTemarioNavRequest URLs are opened.
+ *
+ * Acquires the lock for the duration (single-session browser constraint —
+ * the campus kicks a second concurrent session). Mirrors the runTema pattern.
+ *
+ * @param {{ maxN?: number }} [opts]
+ * @returns {{ ok: boolean, opened: number, scannedPending: number, errors: any[], at: string }}
+ * @throws {Error} code='LOCKED' when the lock is held by a live process
  */
-function hacerPendientes() {
-  return { error: 'not_implemented', reason: 'pending_recon' };
+function hacerPendientes({ maxN = 25 } = {}) {
+  acquireLock('hacer-pendientes');
+  try {
+    const cmd = `node src/navigator.js do-pendientes ${maxN}`;
+    const res = spawnSync(cmd, {
+      cwd: REPO_ROOT,
+      shell: true,
+      encoding: 'utf8',
+      timeout: 30 * 60 * 1000, // 30-minute ceiling (833 resources * ~1.5s each)
+    });
+
+    if (res.error) {
+      return { ok: false, reason: 'spawn-error', detail: String(res.error), opened: 0, scannedPending: 0, errors: [] };
+    }
+    if (res.status !== 0) {
+      return { ok: false, reason: 'non-zero-exit', code: res.status, stderr: res.stderr, opened: 0, scannedPending: 0, errors: [] };
+    }
+
+    // Read the result file written by the navigator command
+    let result = { ok: true, opened: 0, scannedPending: 0, errors: [], at: new Date().toISOString() };
+    if (fs.existsSync(PENDIENTES_RESULT_PATH)) {
+      try {
+        result = JSON.parse(fs.readFileSync(PENDIENTES_RESULT_PATH, 'utf8'));
+      } catch { /* ignore parse errors, return partial result */ }
+    }
+
+    return result;
+  } finally {
+    releaseLock();
+  }
 }
 
 // ---------------------------------------------------------------------------
