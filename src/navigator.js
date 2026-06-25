@@ -1785,6 +1785,102 @@ async function cmdDoExam(modArg, topArg, modeArg) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// do-pendientes — open pending non-exam resources to mark them viewed
+// ---------------------------------------------------------------------------
+
+const { extractPendingResources, isExamHref } = require('./navigator-helpers');
+
+/**
+ * Open up to maxN pending non-exam resources from the temario to mark them
+ * as viewed server-side.
+ *
+ * Recon confirmed (obs #245): a single page.goto to FALTemarioNavRequest.aspx
+ * marks the resource as COMPLETED on the server. No SCORM playback needed.
+ *
+ * Safety guarantee (NON-NEGOTIABLE):
+ *   - Only URLs matching /FALTemarioNavRequest\.aspx/i are opened.
+ *   - isExamHref() rejects any URL containing Test, Examen, Confirmar, or Entregar.
+ *   - Per-resource errors are caught and logged; iteration continues.
+ *
+ * Result is written to dumps/pendientes-result.json so control-core.js can
+ * read it after the spawn completes.
+ *
+ * @param {string|number} [maxNArg=25] - Maximum resources to open (CLI arg)
+ */
+async function cmdDoPendientes(maxNArg) {
+  const maxN = Math.max(0, parseInt(maxNArg, 10) || 25);
+
+  return withBrowser(async ({ page }) => {
+    // Establish campus session and navigate to the full expanded temario
+    await gotoTemario(page);
+    await clickExpandirTodo(page);
+
+    // Grab the full HTML of the temario page for pure parsing
+    const html = await page.content();
+
+    // Pure extraction: collect all pending non-exam resources in DOM order
+    const allPending = extractPendingResources(html);
+    const scannedPending = allPending.length;
+    console.log(`\n📋 Pending resources found: ${scannedPending}`);
+
+    // Safety filter: only FALTemarioNavRequest hrefs (belt-and-suspenders on top
+    // of extractPendingResources which already filters, but isExamHref double-checks).
+    const toOpen = allPending
+      .filter(r => /FALTemarioNavRequest\.aspx/i.test(r.href) && !isExamHref(r.href))
+      .slice(0, maxN);
+
+    const skipped = scannedPending - toOpen.length;
+    console.log(`📂 Will open: ${toOpen.length} (maxN=${maxN}, skipped=${skipped})`);
+
+    let opened = 0;
+    const errors = [];
+
+    for (const resource of toOpen) {
+      try {
+        // Ensure the href is absolute
+        const absoluteHref = resource.href.startsWith('http')
+          ? resource.href
+          : `${BASE_URL}${resource.href.startsWith('/') ? '' : '/'}${resource.href}`;
+
+        // Safety double-check before opening (belt-and-suspenders)
+        if (!/FALTemarioNavRequest\.aspx/i.test(absoluteHref) || isExamHref(absoluteHref)) {
+          console.log(`   ⛔ SKIP (exam/unsafe): ${absoluteHref}`);
+          errors.push({ href: absoluteHref, reason: 'exam-or-unsafe' });
+          continue;
+        }
+
+        console.log(`   🌐 Opening M${resource.idModulo} L${resource.idLeccion}: ${resource.label}`);
+        await page.goto(absoluteHref, { waitUntil: 'domcontentloaded' });
+        // Throttle: ~1500ms between requests to avoid hammering the server
+        await page.waitForTimeout(1500);
+        opened++;
+        console.log(`   ✅ Done (${opened}/${toOpen.length})`);
+      } catch (e) {
+        console.log(`   ⚠️ Error opening L${resource.idLeccion}: ${e.message}`);
+        errors.push({ idLeccion: resource.idLeccion, idModulo: resource.idModulo, reason: e.message });
+      }
+    }
+
+    const result = {
+      ok: true,
+      scannedPending,
+      opened,
+      skipped,
+      errors,
+      at: new Date().toISOString(),
+    };
+
+    ensureDumpDir();
+    const resultFile = path.join(DUMP_DIR, 'pendientes-result.json');
+    fs.writeFileSync(resultFile, JSON.stringify(result, null, 2), 'utf8');
+    console.log(`\n💾 Result: ${resultFile}`);
+    console.log(`   scannedPending=${scannedPending} opened=${opened} skipped=${skipped} errors=${errors.length}`);
+
+    return result;
+  });
+}
+
 const COMMANDS = {
   login: cmdLogin,
   'extract-modules': cmdExtractModules,
@@ -1800,6 +1896,7 @@ const COMMANDS = {
   'dump-home': cmdDumpHome,
   'open-module': cmdOpenModule,
   'apply-grade': cmdApplyGrade,
+  'do-pendientes': cmdDoPendientes,
 };
 
 function cmdApplyGrade(modArg, topArg, gradeArg) {
