@@ -82,4 +82,40 @@ describe('formatRescueMessage', () => {
       assert.doesNotMatch(msg, /opci[oó]n\s*2/i);
     });
   });
+
+  // --- exam-left-open reasons: the attempt was OPENED but not submitted ---
+  describe('exam-left-open reasons', () => {
+    const openReasons = ['zero-questions', 'timeout-waiting-answers', 'zero-answers', 'incomplete'];
+
+    for (const reason of openReasons) {
+      test(`reason "${reason}" shouts that the exam is OPEN and must be finished by hand NOW`, () => {
+        const msg = formatRescueMessage({ code: 'M17T3', title: 'X', reason, remainingSec: 600, answers: [] });
+        assert.match(msg, /ABIERTO/i);            // loud: the exam is open
+        assert.match(msg, /a mano/i);             // finish by hand
+        assert.match(msg, /\bYA\b|AHORA/);        // urgency
+        assert.match(msg, /M17T3/);
+      });
+    }
+
+    test('still lists the answers when the bot had resolved them (e.g. timeout after answering)', () => {
+      const msg = formatRescueMessage({
+        code: 'M17T3', reason: 'timeout-waiting-answers', remainingSec: 600,
+        answers: [{ index: 1, selected: 2, text: 'opción correcta' }],
+      });
+      assert.match(msg, /ABIERTO/i);
+      assert.match(msg, /Q1.*opci[oó]n\s*2/i);
+      assert.match(msg, /opción correcta/);
+    });
+
+    test('still mentions "sin respuestas" when the bot never resolved them (zero-questions)', () => {
+      const msg = formatRescueMessage({ code: 'M17T3', reason: 'zero-questions', remainingSec: null, answers: [] });
+      assert.match(msg, /sin respuestas/i);
+      assert.match(msg, /ABIERTO/i);
+    });
+
+    test('a non-open failure (no-result) does NOT shout EXAMEN ABIERTO', () => {
+      const msg = formatRescueMessage({ code: 'M17T3', reason: 'no-result', remainingSec: null, answers: [] });
+      assert.doesNotMatch(msg, /EXAMEN ABIERTO/i);
+    });
+  });
 });

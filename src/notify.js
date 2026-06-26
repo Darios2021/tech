@@ -56,13 +56,32 @@ function formatRescueMessage({ code, title, reason, remainingSec, answers }) {
     ].join('\n');
   }
 
-  const why = `Entrega FALLÓ: ${reason}`;
-  const time = Number.isFinite(remainingSec)
-    ? `⏱️ Quedan ~${Math.floor(remainingSec / 60)} min — entrá y completá a mano:`
-    : '⏱️ Tiempo restante desconocido — entrá y completá a mano:';
+  // Reasons where the exam was OPENED (timer running) but NOT submitted: the attempt is
+  // live and will be WASTED unless Mike finishes it by hand right now. Shout about it —
+  // this is worse than a never-opened failure and needs immediate human action.
+  const EXAM_LEFT_OPEN = new Set(['zero-questions', 'timeout-waiting-answers', 'zero-answers', 'incomplete']);
+  const examOpen = EXAM_LEFT_OPEN.has(reason);
+
+  const headLine = examOpen
+    ? `🚨 ${code}${title ? ` — "${title}"` : ''} — EXAMEN ABIERTO SIN ENTREGAR`
+    : head;
+  const why = examOpen
+    ? `El bot abrió el examen pero NO pudo entregarlo (${reason}). El intento está EN CURSO y el tiempo corre.`
+    : `Entrega FALLÓ: ${reason}`;
+  const mins = Number.isFinite(remainingSec) ? Math.floor(remainingSec / 60) : null;
+  const time = examOpen
+    ? (mins != null
+        ? `⏱️ Quedan ~${mins} min — entrá AHORA y entregalo a mano:`
+        : '⏱️ Tiempo restante desconocido — entrá YA y entregalo a mano:')
+    : (mins != null
+        ? `⏱️ Quedan ~${mins} min — entrá y completá a mano:`
+        : '⏱️ Tiempo restante desconocido — entrá y completá a mano:');
 
   if (!answers || answers.length === 0) {
-    return [head, why, time, '(sin respuestas disponibles — el bot no llegó a resolverlo)'].join('\n');
+    const noAns = examOpen
+      ? '(sin respuestas — el bot no llegó a resolverlo; entrá y respondé a mano YA)'
+      : '(sin respuestas disponibles — el bot no llegó a resolverlo)';
+    return [headLine, why, time, noAns].join('\n');
   }
 
   const lines = answers.map((a) => {
@@ -71,7 +90,7 @@ function formatRescueMessage({ code, title, reason, remainingSec, answers }) {
     return ` Q${idx} → opción ${opt}${t}`;
   });
 
-  return [head, why, time, ...lines].join('\n');
+  return [headLine, why, time, ...lines].join('\n');
 }
 
 // ---------------------------------------------------------------------------
