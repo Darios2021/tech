@@ -791,7 +791,10 @@ async function cmdDownloadTopic(modArg, topArg) {
     };
 
     const resources = [...(topic.resources || [])];
-    const resourceTimeout = Number(process.env.RESOURCE_TIMEOUT_MS) || 30000;
+    // 60s default: on a degraded campus each resource fetch can exceed the old 30s and
+    // leave an incomplete download (only index.json, no PDF), which then fails the
+    // pre-exam PDF validation and aborts the whole run before the exam even opens.
+    const resourceTimeout = Number(process.env.RESOURCE_TIMEOUT_MS) || 60000;
 
     for (const r of resources) {
       if (!r.url) {
