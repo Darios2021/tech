@@ -55,8 +55,9 @@ Lanzar con `run_in_background: true`. Guardar el task id. **NO leas su output to
 **7. Poll FOREGROUND hasta que `do-exam` extraiga** — llamada bash bloqueante (NO cede el turno):
 
 ```bash
-node scripts/wait-for.js dumps/exam-M<N>T<M>.json --key questionCount --min 1 --timeout 120000
+node scripts/wait-for.js dumps/exam-M<N>T<M>.json --key questionCount --min 1 --timeout 300000
 ```
+Timeout 5 min: en campus degradado, `do-exam` puede tardar (gotoTemario lento + openExamLive espera hasta ~2 min a que rendericen las preguntas). NO bajar este timeout por debajo de lo que tolera `openExamLive`, o abortarías mientras do-exam todavía está abriendo el examen (riesgo de dejar el intento a medias).
 - Exit 0 (`READY ... questionCount=K`) → seguir.
 - Exit 1 (`TIMEOUT`) → `do-exam` no extrajo (campus caído / 0 preguntas / conflicto de sesión). Abortar y reportar el motivo concreto (revisar `dumps/do-result-M<N>T<M>.json` si existe).
 
