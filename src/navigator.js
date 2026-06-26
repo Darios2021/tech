@@ -555,6 +555,11 @@ async function withBrowser(fn, { headless = false } = {}) {
     viewport: { width: 1280, height: 800 },
   });
   const page = context.pages()[0] || await context.newPage();
+  // The TECH campus degrades intermittently — authenticated navigations can take
+  // 30-60s+. The 30s Playwright default then times out mid-flow (gotoTemario /
+  // openExamLive), aborting an otherwise-recoverable run. A generous navigation
+  // timeout lets slow-but-working pages finish in one shot.
+  page.setDefaultNavigationTimeout(90000);
   try {
     await ensureLoggedIn(page);
     return await fn({ page, context });
@@ -1525,12 +1530,33 @@ function normalizeAnswers(rawAnswers, questions) {
 async function openExamLive(page, examUrl) {
   await page.goto(examUrl, { waitUntil: 'domcontentloaded', referer: page.url() });
   await page.waitForTimeout(2500);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const inputsCount = await page.locator('input[type="radio"], input[type="checkbox"]').count();
-    if (inputsCount > 0) break;
-    const clicked = await clickFirstVisible(page, examStartButtons(page), 2500);
-    if (clicked) await page.waitForTimeout(3500);
-    else break;
+
+  // Are the question inputs already present in ANY frame?
+  const hasInputs = async () => {
+    for (const fr of page.frames()) {
+      try {
+        if (await fr.locator('input[type="radio"], input[type="checkbox"]').count() > 0) return true;
+      } catch (_) { /* frame detached */ }
+    }
+    return false;
+  };
+
+  // If we're still on the confirmation page ("¿Desea hacer el examen?"), click "start".
+  for (let attempt = 0; attempt < 3 && !(await hasInputs()); attempt++) {
+    const clicked = await clickFirstVisible(page, examStartButtons(page), 4000);
+    if (!clicked) break;
+    await page.waitForTimeout(3500);
+  }
+
+  // The exam page (FALTemarioTest.aspx) often COMMITS before its questions render on a
+  // degraded campus — extracting immediately yields 0 questions and aborts a perfectly
+  // valid attempt. Poll until the inputs actually appear (or give up after ~50s and let
+  // the caller abort on 0). This is the fix for the "zero-questions" abort on M17T2.
+  const deadline = Date.now() + 50000;
+  while (Date.now() < deadline) {
+    if (await hasInputs()) break;
+    await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(2000);
   }
   console.log(`🌐 URL examen: ${page.url()}`);
 }
