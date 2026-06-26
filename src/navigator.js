@@ -1549,14 +1549,23 @@ async function openExamLive(page, examUrl) {
   }
 
   // The exam page (FALTemarioTest.aspx) often COMMITS before its questions render on a
-  // degraded campus — extracting immediately yields 0 questions and aborts a perfectly
-  // valid attempt. Poll until the inputs actually appear (or give up after ~50s and let
-  // the caller abort on 0). This is the fix for the "zero-questions" abort on M17T2.
-  const deadline = Date.now() + 50000;
+  // degraded campus — extracting immediately yields 0 questions and aborts AFTER the
+  // exam was already opened, leaving a half-used attempt ("ingresado, no terminado").
+  // Aborting post-open is the worst outcome, so be very tolerant here: poll up to ~2 min
+  // for the inputs to appear, and reload once midway (the exam body sometimes needs a
+  // fresh load to populate). This is the fix for the "zero-questions" abort on a slow campus.
+  const start = Date.now();
+  const deadline = start + 120000;
+  let reloaded = false;
   while (Date.now() < deadline) {
     if (await hasInputs()) break;
+    if (!reloaded && Date.now() - start > 40000) {
+      console.log('   ↻ Preguntas aún no renderizan — recargo la página del examen una vez...');
+      await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+      reloaded = true;
+    }
     await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(2500);
   }
   console.log(`🌐 URL examen: ${page.url()}`);
 }
