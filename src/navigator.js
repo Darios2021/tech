@@ -744,6 +744,34 @@ function safeName(s) {
   return (s || 'unnamed').replace(/[^a-z0-9]+/gi, '-').toLowerCase().slice(0, 60);
 }
 
+// Waits for the in-browser leccionFrame to stream a PDF (SCORM-gated assets a raw request
+// can't fetch). Prefers a captured response whose URL carries the same IDLeccion; after a
+// short grace, accepts any PDF captured since this resource began loading. Returns null on
+// timeout. Callers MUST await this synchronously inside the sequential resource loop so a
+// late PDF can't be mis-attributed to the next resource.
+async function waitForCapturedPdf(page, pdfByUrl, idLeccion, seenBefore, timeoutMs = 45000) {
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  while (Date.now() < deadline) {
+    if (idLeccion) {
+      for (const [url, buf] of pdfByUrl) {
+        if (url.includes(idLeccion)) return { url, buf, matchedById: true };
+      }
+    }
+    // Grace window lets an IDLeccion-matched response win before falling back to "newest
+    // PDF since this resource started" — unambiguous because the loop blocks here.
+    if (Date.now() - start > 6000) {
+      const fresh = [...pdfByUrl.keys()].filter(u => !seenBefore.has(u));
+      if (fresh.length) {
+        const url = fresh[fresh.length - 1];
+        return { url, buf: pdfByUrl.get(url), matchedById: false };
+      }
+    }
+    await page.waitForTimeout(1500);
+  }
+  return null;
+}
+
 async function cmdDownloadTopic(modArg, topArg) {
   const moduleNum = parseInt(modArg, 10);
   const topicNum = parseInt(topArg, 10);
@@ -796,6 +824,22 @@ async function cmdDownloadTopic(modArg, topArg) {
     // pre-exam PDF validation and aborts the whole run before the exam even opens.
     const resourceTimeout = Number(process.env.RESOURCE_TIMEOUT_MS) || 60000;
 
+    // PDF SCORM lessons serve the binary directly into the in-browser leccionFrame.
+    // A separate context.request.get then hits an already-opened lesson and gets
+    // bounced to login, so the PDF silently fails to download. Capture PDF bodies
+    // from the live browser responses instead — these carry the full session/SCORM
+    // context the raw request lacks.
+    const pdfByUrl = new Map();
+    page.on('response', async (resp) => {
+      try {
+        const rct = (resp.headers()['content-type'] || '').toLowerCase();
+        if (rct.includes('pdf')) {
+          const body = await resp.body();
+          if (body && body.length) pdfByUrl.set(resp.url(), body);
+        }
+      } catch { /* body may be unavailable on some responses; ignore */ }
+    });
+
     for (const r of resources) {
       if (!r.url) {
         console.log(`   ⏭️  ${r.label} (sin URL)`);
@@ -803,6 +847,7 @@ async function cmdDownloadTopic(modArg, topArg) {
         continue;
       }
       console.log(`   📥 ${r.label}...`);
+      const pdfSeenBefore = new Set(pdfByUrl.keys());
       try {
         const response = await page.goto(r.url, {
           waitUntil: 'domcontentloaded',
@@ -857,6 +902,7 @@ async function cmdDownloadTopic(modArg, topArg) {
         let leccionEntry = null;
         if (leccion) {
           const leccionUrl = new URL(leccion.src, finalUrl).toString();
+          const idLeccion = (leccion.src.match(/IDLeccion=(\d+)/i) || [])[1] || null;
           console.log(`      ↳ leccion: ${leccionUrl}`);
           try {
             const resp = await context.request.get(leccionUrl, {
@@ -865,31 +911,53 @@ async function cmdDownloadTopic(modArg, topArg) {
             });
             const lct = (resp.headers()['content-type'] || '').toLowerCase();
             const buf = await resp.body();
-            let lext = 'html';
-            if (lct.includes('pdf')) lext = 'pdf';
-            else if (lct.includes('json')) lext = 'json';
-            else if (lct.includes('video')) lext = 'mp4';
-            else if (lct.includes('image/png')) lext = 'png';
-            else if (lct.includes('image/jpeg')) lext = 'jpg';
-            const lfname = `${safeName(r.label)}.leccion.${lext}`;
-            fs.writeFileSync(path.join(outDir, lfname), buf);
-            leccionEntry = { url: leccionUrl, file: lfname, contentType: lct, bytes: buf.length };
+            // SCORM-gated assets (typically the topic PDF) bounce the raw request to login
+            // because the in-browser leccionFrame already opened the lesson. Detect that and
+            // recover the bytes from the live browser capture instead.
+            const looksLikeLogin = !lct.includes('pdf')
+              && /Iniciar sesi.n|FLIIdentificarse|Permiso de acceso denegado/i.test(buf.slice(0, 4000).toString('utf8'));
 
-            // Extraer metadatos útiles del HTML (Vimeo/Storyline)
-            if (lext === 'html') {
-              const text = buf.toString('utf8');
-              const canonical = text.match(/<link[^>]+rel="canonical"[^>]+href="([^"]+)"/i);
-              const title = text.match(/<title>([^<]+)<\/title>/i);
-              const vimeo = text.match(/player\.vimeo\.com\/video\/(\d+)/i);
-              const storyline = /Articulate|Storyline|storyline/i.test(text);
-              leccionEntry.meta = {};
-              if (canonical) leccionEntry.meta.canonicalUrl = canonical[1];
-              if (title) leccionEntry.meta.title = title[1].trim();
-              if (vimeo) leccionEntry.meta.vimeoId = vimeo[1];
-              if (storyline) leccionEntry.meta.format = 'articulate-storyline';
+            if (looksLikeLogin) {
+              // Block here until THIS lesson's PDF is captured (matched by IDLeccion when
+              // possible). Waiting synchronously is what fixes mis-attribution: the loop is
+              // sequential, so the next resource can't start and steal a late PDF.
+              const captured = await waitForCapturedPdf(page, pdfByUrl, idLeccion, pdfSeenBefore, 45000);
+              if (captured) {
+                const lfname = `${safeName(r.label)}.leccion.pdf`;
+                fs.writeFileSync(path.join(outDir, lfname), captured.buf);
+                leccionEntry = { url: captured.url, file: lfname, contentType: 'application/pdf', bytes: captured.buf.length, via: captured.matchedById ? 'browser-capture:id' : 'browser-capture:window' };
+                console.log(`      ↳ ${lfname} (${captured.buf.length} bytes, captured from frame${captured.matchedById ? ' by IDLeccion' : ''})`);
+              } else {
+                leccionEntry = { url: leccionUrl, error: 'scorm-gated: login bounce sin PDF capturado' };
+                console.log(`      ⚠️ ${r.label}: lección SCORM sin PDF capturado`);
+              }
+            } else {
+              let lext = 'html';
+              if (lct.includes('pdf')) lext = 'pdf';
+              else if (lct.includes('json')) lext = 'json';
+              else if (lct.includes('video')) lext = 'mp4';
+              else if (lct.includes('image/png')) lext = 'png';
+              else if (lct.includes('image/jpeg')) lext = 'jpg';
+              const lfname = `${safeName(r.label)}.leccion.${lext}`;
+              fs.writeFileSync(path.join(outDir, lfname), buf);
+              leccionEntry = { url: leccionUrl, file: lfname, contentType: lct, bytes: buf.length };
+
+              // Extraer metadatos útiles del HTML (Vimeo/Storyline)
+              if (lext === 'html') {
+                const text = buf.toString('utf8');
+                const canonical = text.match(/<link[^>]+rel="canonical"[^>]+href="([^"]+)"/i);
+                const title = text.match(/<title>([^<]+)<\/title>/i);
+                const vimeo = text.match(/player\.vimeo\.com\/video\/(\d+)/i);
+                const storyline = /Articulate|Storyline|storyline/i.test(text);
+                leccionEntry.meta = {};
+                if (canonical) leccionEntry.meta.canonicalUrl = canonical[1];
+                if (title) leccionEntry.meta.title = title[1].trim();
+                if (vimeo) leccionEntry.meta.vimeoId = vimeo[1];
+                if (storyline) leccionEntry.meta.format = 'articulate-storyline';
+              }
+
+              console.log(`      ↳ ${lfname} (${buf.length} bytes, ${lct})`);
             }
-
-            console.log(`      ↳ ${lfname} (${buf.length} bytes, ${lct})`);
           } catch (e) {
             leccionEntry = { url: leccionUrl, error: e.message };
           }
