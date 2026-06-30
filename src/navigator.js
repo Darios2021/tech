@@ -904,6 +904,7 @@ async function cmdDownloadTopic(modArg, topArg) {
           const leccionUrl = new URL(leccion.src, finalUrl).toString();
           const idLeccion = (leccion.src.match(/IDLeccion=(\d+)/i) || [])[1] || null;
           console.log(`      ↳ leccion: ${leccionUrl}`);
+          let leccionSaved = false;
           try {
             const resp = await context.request.get(leccionUrl, {
               headers: { Referer: finalUrl },
@@ -912,26 +913,12 @@ async function cmdDownloadTopic(modArg, topArg) {
             const lct = (resp.headers()['content-type'] || '').toLowerCase();
             const buf = await resp.body();
             // SCORM-gated assets (typically the topic PDF) bounce the raw request to login
-            // because the in-browser leccionFrame already opened the lesson. Detect that and
-            // recover the bytes from the live browser capture instead.
+            // because the in-browser leccionFrame already opened the lesson. Detect that so
+            // we fall through to recover the bytes from the live browser capture instead.
             const looksLikeLogin = !lct.includes('pdf')
               && /Iniciar sesi.n|FLIIdentificarse|Permiso de acceso denegado/i.test(buf.slice(0, 4000).toString('utf8'));
 
-            if (looksLikeLogin) {
-              // Block here until THIS lesson's PDF is captured (matched by IDLeccion when
-              // possible). Waiting synchronously is what fixes mis-attribution: the loop is
-              // sequential, so the next resource can't start and steal a late PDF.
-              const captured = await waitForCapturedPdf(page, pdfByUrl, idLeccion, pdfSeenBefore, 45000);
-              if (captured) {
-                const lfname = `${safeName(r.label)}.leccion.pdf`;
-                fs.writeFileSync(path.join(outDir, lfname), captured.buf);
-                leccionEntry = { url: captured.url, file: lfname, contentType: 'application/pdf', bytes: captured.buf.length, via: captured.matchedById ? 'browser-capture:id' : 'browser-capture:window' };
-                console.log(`      ↳ ${lfname} (${captured.buf.length} bytes, captured from frame${captured.matchedById ? ' by IDLeccion' : ''})`);
-              } else {
-                leccionEntry = { url: leccionUrl, error: 'scorm-gated: login bounce sin PDF capturado' };
-                console.log(`      ⚠️ ${r.label}: lección SCORM sin PDF capturado`);
-              }
-            } else {
+            if (!looksLikeLogin) {
               let lext = 'html';
               if (lct.includes('pdf')) lext = 'pdf';
               else if (lct.includes('json')) lext = 'json';
@@ -941,6 +928,7 @@ async function cmdDownloadTopic(modArg, topArg) {
               const lfname = `${safeName(r.label)}.leccion.${lext}`;
               fs.writeFileSync(path.join(outDir, lfname), buf);
               leccionEntry = { url: leccionUrl, file: lfname, contentType: lct, bytes: buf.length };
+              leccionSaved = true;
 
               // Extraer metadatos útiles del HTML (Vimeo/Storyline)
               if (lext === 'html') {
@@ -958,8 +946,27 @@ async function cmdDownloadTopic(modArg, topArg) {
 
               console.log(`      ↳ ${lfname} (${buf.length} bytes, ${lct})`);
             }
+            // looksLikeLogin → fall through to the capture recovery below.
           } catch (e) {
+            // Raw fetch failed (timeout on a degraded campus, network error). The in-browser
+            // leccionFrame may still have streamed the asset — fall through to recover it.
             leccionEntry = { url: leccionUrl, error: e.message };
+          }
+
+          // Recovery path for SCORM-gated PDFs: both a login bounce AND a raw-fetch failure
+          // land here. The leccionFrame streams the binary into the browser, so pull it from
+          // the live capture, matched by IDLeccion. Synchronous wait prevents mis-attribution.
+          if (!leccionSaved) {
+            const captured = await waitForCapturedPdf(page, pdfByUrl, idLeccion, pdfSeenBefore, 45000);
+            if (captured) {
+              const lfname = `${safeName(r.label)}.leccion.pdf`;
+              fs.writeFileSync(path.join(outDir, lfname), captured.buf);
+              leccionEntry = { url: captured.url, file: lfname, contentType: 'application/pdf', bytes: captured.buf.length, via: captured.matchedById ? 'browser-capture:id' : 'browser-capture:window' };
+              console.log(`      ↳ ${lfname} (${captured.buf.length} bytes, captured from frame${captured.matchedById ? ' by IDLeccion' : ''})`);
+            } else {
+              if (!leccionEntry) leccionEntry = { url: leccionUrl, error: 'sin contenido: raw fetch falló y sin PDF capturado' };
+              console.log(`      ⚠️ ${r.label}: ${leccionEntry.error || 'lección sin PDF capturado'}`);
+            }
           }
         }
 
