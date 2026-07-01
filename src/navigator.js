@@ -835,7 +835,12 @@ async function cmdDownloadTopic(modArg, topArg) {
         const rct = (resp.headers()['content-type'] || '').toLowerCase();
         if (rct.includes('pdf')) {
           const body = await resp.body();
-          if (body && body.length) pdfByUrl.set(resp.url(), body);
+          // Only real PDFs: Chrome's built-in viewer emits a tiny HTML "pdf_embedder"
+          // scaffold whose content-type is still application/pdf. Gate on the %PDF-
+          // magic bytes so that shell never gets saved as the lesson PDF.
+          if (body && body.length > 5 && body.slice(0, 5).toString('latin1') === '%PDF-') {
+            pdfByUrl.set(resp.url(), body);
+          }
         }
       } catch { /* body may be unavailable on some responses; ignore */ }
     });
